@@ -250,6 +250,86 @@ pub unsafe fn gemv_4rows_bf16_avx2(
     [s0, s1, s2, s3]
 }
 
+/// AVX2+FMA dot product between `f32` activation slice and raw `Q8_0` weight blocks.
+///
+/// # Safety
+/// Caller must verify `avx2` and `fma` CPU features are available, `x.len() % 32 == 0`,
+/// and `w_bytes.len() >= (x.len() / 32) * 36`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn dot_q8_0_avx2(x: &[f32], w_bytes: &[u8]) -> f32 {
+    let n_blocks = x.len() / 32;
+    let xp = x.as_ptr();
+    let wp = w_bytes.as_ptr();
+    let mut total = _mm256_setzero_ps();
+
+    for b in 0..n_blocks {
+        let blk = wp.add(b * 36);
+        let scale = f32::from_le_bytes([*blk, *blk.add(1), *blk.add(2), *blk.add(3)]);
+        let qp = blk.add(4);
+        let xbase = xp.add(b * 32);
+
+        let q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(qp as *const __m128i)));
+        let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            qp.add(8) as *const __m128i
+        )));
+        let q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            qp.add(16) as *const __m128i
+        )));
+        let q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+            qp.add(24) as *const __m128i
+        )));
+
+        let mut acc = _mm256_mul_ps(_mm256_loadu_ps(xbase), q0);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(xbase.add(8)), q1, acc);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(xbase.add(16)), q2, acc);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(xbase.add(24)), q3, acc);
+
+        total = _mm256_fmadd_ps(_mm256_set1_ps(scale), acc, total);
+    }
+    hsum256_ps(total)
+}
+
+/// AVX2+FMA dot product between `f32` activation slice and raw `Q4_0` weight blocks.
+///
+/// # Safety
+/// Caller must verify `avx2` and `fma` CPU features are available, `x.len() % 32 == 0`,
+/// and `w_bytes.len() >= (x.len() / 32) * 20`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn dot_q4_0_avx2(x: &[f32], w_bytes: &[u8]) -> f32 {
+    let n_blocks = x.len() / 32;
+    let xp = x.as_ptr();
+    let wp = w_bytes.as_ptr();
+    let mask_lo = _mm_set1_epi8(0x0F);
+    let eight = _mm_set1_epi8(8);
+    let mut total = _mm256_setzero_ps();
+
+    for b in 0..n_blocks {
+        let blk = wp.add(b * 20);
+        let scale = f32::from_le_bytes([*blk, *blk.add(1), *blk.add(2), *blk.add(3)]);
+        let packed = _mm_loadu_si128(blk.add(4) as *const __m128i);
+        let lo = _mm_sub_epi8(_mm_and_si128(packed, mask_lo), eight);
+        let hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(packed, 4), mask_lo), eight);
+        let bytes_0_15 = _mm_unpacklo_epi8(lo, hi);
+        let bytes_16_31 = _mm_unpackhi_epi8(lo, hi);
+
+        let xbase = xp.add(b * 32);
+        let q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes_0_15));
+        let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(bytes_0_15, 8)));
+        let q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes_16_31));
+        let q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(bytes_16_31, 8)));
+
+        let mut acc = _mm256_mul_ps(_mm256_loadu_ps(xbase), q0);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(xbase.add(8)), q1, acc);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(xbase.add(16)), q2, acc);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(xbase.add(24)), q3, acc);
+
+        total = _mm256_fmadd_ps(_mm256_set1_ps(scale), acc, total);
+    }
+    hsum256_ps(total)
+}
+
 /// Dispatch helper for x86_64 dot product against raw weight bytes.
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -280,6 +360,14 @@ pub fn dot_bytes_x86(
                 // SAFETY: `has_avx2 && has_f16c` verified AVX2+FMA+F16C.
                 return unsafe { dot_f16_avx2(x, w_bytes) };
             }
+            DType::Q8_0 if x.len().is_multiple_of(32) => {
+                // SAFETY: `has_avx2` verified AVX2+FMA and `x.len() % 32 == 0`.
+                return unsafe { dot_q8_0_avx2(x, w_bytes) };
+            }
+            DType::Q4_0 if x.len().is_multiple_of(32) => {
+                // SAFETY: `has_avx2` verified AVX2+FMA and `x.len() % 32 == 0`.
+                return unsafe { dot_q4_0_avx2(x, w_bytes) };
+            }
             _ => {}
         }
     }
@@ -308,5 +396,40 @@ pub unsafe fn axpy_f32_avx2(dst: &mut [f32], src: &[f32], scale: f32) {
     while i < n {
         *dp.add(i) += scale * *sp.add(i);
         i += 1;
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::tensor::{quantize_row_q4_0, quantize_row_q8_0};
+
+    #[test]
+    fn avx2_q8_and_q4_match_scalar() {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        let x: Vec<f32> = (0..128).map(|i| ((i as f32) - 64.0) * 0.03).collect();
+        let w: Vec<f32> = (0..128)
+            .map(|i| (((i * 7) % 128) as f32 - 64.0) * 0.02)
+            .collect();
+
+        let mut q8 = vec![0u8; DType::Q8_0.row_bytes(128)];
+        quantize_row_q8_0(&w, &mut q8);
+        let s8 = scalar::dot_f32_bytes_scalar(&x, &q8, DType::Q8_0);
+        let v8 = unsafe { dot_q8_0_avx2(&x, &q8) };
+        assert!(
+            (s8 - v8).abs() < 1e-5,
+            "q8 mismatch: scalar={s8}, avx2={v8}"
+        );
+
+        let mut q4 = vec![0u8; DType::Q4_0.row_bytes(128)];
+        quantize_row_q4_0(&w, &mut q4);
+        let s4 = scalar::dot_f32_bytes_scalar(&x, &q4, DType::Q4_0);
+        let v4 = unsafe { dot_q4_0_avx2(&x, &q4) };
+        assert!(
+            (s4 - v4).abs() < 1e-5,
+            "q4 mismatch: scalar={s4}, avx2={v4}"
+        );
     }
 }

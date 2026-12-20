@@ -9,6 +9,7 @@ pub mod json;
 pub mod kernels;
 pub mod mmap;
 pub mod model;
+pub mod muse_format;
 pub mod safetensors;
 pub mod server;
 pub mod tensor;

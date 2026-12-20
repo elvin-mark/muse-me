@@ -34,6 +34,17 @@ Reuses the KV cache across turns. Supported commands:
 - `/help`: Show available commands
 - `/quit` / `/exit`: Exit the REPL
 
+### `quantize` — Offline Q8_0 / Q4_0 Quantization
+
+```bash
+muse-me quantize \
+  --input /path/to/Muse-Glimmer-1.5-30B \
+  --output /path/to/Muse-Glimmer-1.5-30B-Q4 \
+  --dtype q4_0   # or q8_0
+```
+
+Writes a 64-byte-aligned `model.muse` checkpoint (block-quantizing eligible 2D projection/embedding matrices while keeping 1D norms/biases and `position_embedding_table` in `F32`) and copies `config.json` and `tokenizer.json`. The output directory can be passed directly to `--model` in `run`, `repl`, `serve`, and `verify`.
+
 ### `serve` — OpenAI-Compatible HTTP/1.1 + SSE Server
 
 ```bash

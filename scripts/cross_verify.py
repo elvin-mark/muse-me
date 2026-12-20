@@ -152,7 +152,7 @@ def write_minimal_tokenizer(model_dir: Path, vocab_size: int, image_token_id: in
     (model_dir / "tokenizer.json").write_text(json.dumps(tok_json))
 
 
-def check_close(name: str, a: np.ndarray, b: np.ndarray, atol: float):
+def check_close(name: str, a: np.ndarray, b: np.ndarray, atol: float, min_cos: float = 0.0):
     assert a.shape == b.shape, f"{name} shape mismatch: {a.shape} vs {b.shape}"
     diff = np.abs(a - b)
     max_abs = float(diff.max())
@@ -160,12 +160,187 @@ def check_close(name: str, a: np.ndarray, b: np.ndarray, atol: float):
     cos_sim = float(np.dot(a.ravel(), b.ravel()) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
     print(f"  [{name}] max_abs_err={max_abs:.2e}, mean_abs_err={mean_abs:.2e}, cos_sim={cos_sim:.7f}")
     assert max_abs < atol, f"{name} FAILED: max_abs_err={max_abs} >= {atol}"
+    assert cos_sim >= min_cos, f"{name} FAILED: cos_sim={cos_sim} < {min_cos}"
 
 
 def run_verify(args: list[str]):
     res = subprocess.run([str(BIN), "verify", *args], capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"muse-me verify failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
+
+def load_dequantized_muse_into_hf(muse_path: Path, hf_model: MuseGlimmerForConditionalGeneration):
+    """Read `model.muse`, dequantize Q8_0/Q4_0 tensors in Python, and load into `hf_model`."""
+    raw = muse_path.read_bytes()
+    assert raw[:8] == b"MUSEBIN1"
+    hdr_len = int.from_bytes(raw[8:16], "little")
+    header = json.loads(raw[16 : 16 + hdr_len].decode("utf-8"))
+    data_base = (16 + hdr_len + 63) & ~63
+
+    sd = {}
+    for name, info in header.items():
+        dtype = info["dtype"]
+        shape = tuple(info["shape"])
+        start, end = info["data_offsets"]
+        payload = raw[data_base + start : data_base + end]
+        if dtype == "F32":
+            arr = np.frombuffer(payload, dtype=np.float32).reshape(shape).copy()
+        elif dtype == "Q8_0":
+            rows, cols = shape
+            n_blocks = rows * (cols // 32)
+            blk = np.frombuffer(payload, dtype=np.uint8).reshape(n_blocks, 36)
+            scales = blk[:, :4].copy().view(np.float32)
+            qs = blk[:, 4:].view(np.int8).astype(np.float32)
+            arr = (qs * scales).reshape(shape)
+        elif dtype == "Q4_0":
+            rows, cols = shape
+            n_blocks = rows * (cols // 32)
+            blk = np.frombuffer(payload, dtype=np.uint8).reshape(n_blocks, 20)
+            scales = blk[:, :4].copy().view(np.float32)
+            packed = blk[:, 4:]
+            lo = (packed & 0x0F).astype(np.int32) - 8
+            hi = (packed >> 4).astype(np.int32) - 8
+            qs = np.empty((n_blocks, 32), dtype=np.float32)
+            qs[:, 0::2] = lo
+            qs[:, 1::2] = hi
+            arr = (qs * scales).reshape(shape)
+        else:
+            raise ValueError(f"unexpected dtype {dtype} in .muse")
+        sd[name] = torch.from_numpy(arr)
+
+    hf_model.load_state_dict(sd, strict=True)
+
+
+def run_quantized_parity_suite(quant_dtype: str, fp32_min_cos: float):
+    print(f"\n================ CROSS-VERIFICATION ({quant_dtype.upper()}) ================")
+    cfg, hf_fp32 = build_synthetic_model(dtype=torch.float32)
+    _, hf_deq = build_synthetic_model(dtype=torch.float32)
+    tcfg = cfg.text_config
+    vcfg = cfg.vision_config
+    patch_dim = vcfg.patch_temporal * 3 * vcfg.patch_size * vcfg.patch_size
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        hf_dir = tmpdir / "hf_model"
+        quant_dir = tmpdir / f"muse_{quant_dtype}"
+        hf_fp32.save_pretrained(hf_dir, safe_serialization=True)
+        write_minimal_tokenizer(hf_dir, tcfg.vocab_size, cfg.image_token_id, cfg.video_token_id)
+
+        q_res = subprocess.run(
+            [str(BIN), "quantize", "--input", str(hf_dir), "--output", str(quant_dir), "--dtype", quant_dtype],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        print(f"  [quantize] {q_res.stderr.strip()}")
+        muse_path = quant_dir / "model.muse"
+        assert muse_path.is_file()
+
+        # Load the exact dequantized Q8_0/Q4_0 weights into `hf_deq` for bit-exact kernel parity
+        load_dequantized_muse_into_hf(muse_path, hf_deq)
+
+        # Suite 1: Text prefill + 4 decode steps (exact parity vs dequantized HF + quality vs FP32 HF)
+        print("\n--- Suite 1: Text Prefill + 4 Decode Steps ---")
+        prompt_ids = [1, 15, 42, 7, 88, 23, 64]
+        with torch.no_grad():
+            fp32_l0 = hf_fp32(input_ids=torch.tensor([prompt_ids], dtype=torch.long)).logits[0, -1].numpy()
+
+        hf_logits_steps = []
+        with torch.no_grad():
+            hf_out = hf_deq(input_ids=torch.tensor([prompt_ids], dtype=torch.long), use_cache=True)
+            l0 = hf_out.logits[0, -1].float().numpy()
+            hf_logits_steps.append(l0)
+            past_kv = hf_out.past_key_values
+            tok = int(np.argmax(l0))
+            for _ in range(4):
+                step_out = hf_deq(
+                    input_ids=torch.tensor([[tok]], dtype=torch.long),
+                    past_key_values=past_kv,
+                    use_cache=True,
+                )
+                lt = step_out.logits[0, -1].float().numpy()
+                hf_logits_steps.append(lt)
+                past_kv = step_out.past_key_values
+                tok = int(np.argmax(lt))
+
+        out_bin = tmpdir / "text_logits.bin"
+        run_verify([
+            "--model", str(quant_dir),
+            "--mode", "text",
+            "--tokens", ",".join(str(x) for x in prompt_ids),
+            "--decode-steps", "4",
+            "--output", str(out_bin),
+        ])
+        rust_logits = np.fromfile(out_bin, dtype=np.float32).reshape(5, tcfg.vocab_size)
+        check_close(f"text prefill vs FP32 ({quant_dtype} quality)", fp32_l0, rust_logits[0], atol=0.1, min_cos=fp32_min_cos)
+        for s in range(5):
+            label = "text prefill (exact vs dequant HF)" if s == 0 else f"text decode step {s - 1} (exact)"
+            check_close(label, hf_logits_steps[s], rust_logits[s], atol=1e-4, min_cos=0.999999)
+            assert int(np.argmax(hf_logits_steps[s])) == int(np.argmax(rust_logits[s])), (
+                f"{label} argmax mismatch!"
+            )
+
+        # Suite 2: Vision Tower (1x6x8)
+        print("\n--- Suite 2: Vision Tower + Pixel Shuffle + Adapter + Projection (1x6x8) ---")
+        torch.manual_seed(123)
+        img_grid = torch.tensor([[1, 6, 8]], dtype=torch.long)
+        img_pixels = torch.randn(48, patch_dim, dtype=torch.float32)
+        with torch.no_grad():
+            hf_img_feats = hf_deq.get_image_features(
+                pixel_values=img_pixels,
+                image_grid_thw=img_grid,
+            ).pooler_output[0].float().numpy()
+
+        in_pix = tmpdir / "img_pixels.bin"
+        out_vis = tmpdir / "img_feats.bin"
+        img_pixels.numpy().astype(np.float32).tofile(in_pix)
+        run_verify([
+            "--model", str(quant_dir),
+            "--mode", "vision",
+            "--input", str(in_pix),
+            "--grid", "1,6,8",
+            "--output", str(out_vis),
+        ])
+        rust_img_feats = np.fromfile(out_vis, dtype=np.float32).reshape(12, tcfg.hidden_size)
+        check_close("vision features (image 1x6x8, exact)", hf_img_feats, rust_img_feats, atol=1e-4, min_cos=0.999999)
+
+        # Suite 3: Multimodal Image + Text Prefill
+        print("\n--- Suite 3: Multimodal Image + Text Prefill ---")
+        mm_ids = [1, 10, 20] + [cfg.image_token_id] * 12 + [30, 40]
+        with torch.no_grad():
+            hf_mm = hf_deq(
+                input_ids=torch.tensor([mm_ids], dtype=torch.long),
+                pixel_values=img_pixels,
+                image_grid_thw=img_grid,
+                use_cache=True,
+            )
+            hf_mm_logits = hf_mm.logits[0, -1].float().numpy()
+            pre_emb = hf_deq.model.language_model.embed_tokens(torch.tensor([[1, 10, 20]])).squeeze(0).float().numpy()
+            suf_emb = hf_deq.model.language_model.embed_tokens(torch.tensor([[30, 40]])).squeeze(0).float().numpy()
+
+        combined = np.ascontiguousarray(np.concatenate([pre_emb, rust_img_feats, suf_emb], axis=0), dtype=np.float32)
+        in_mm = tmpdir / "mm_embeds.bin"
+        out_mm = tmpdir / "mm_logits.bin"
+        combined.tofile(in_mm)
+        run_verify([
+            "--model", str(quant_dir),
+            "--mode", "prefill-embed",
+            "--input", str(in_mm),
+            "--decode-steps", "0",
+            "--output", str(out_mm),
+        ])
+        rust_mm_logits = np.fromfile(out_mm, dtype=np.float32)
+        check_close("image+text prefill (exact)", hf_mm_logits, rust_mm_logits, atol=1e-4, min_cos=0.999999)
+        assert int(np.argmax(hf_mm_logits)) == int(np.argmax(rust_mm_logits))
+
+        # Suite 4: CLI `run` smoke test on quantized model
+        cli_res = subprocess.run(
+            [str(BIN), "run", "--model", str(quant_dir), "--prompt", "hello", "--max-tokens", "4"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        print(f"  [cli run ({quant_dtype})] succeeded (stdout={cli_res.stdout.strip()!r})")
 
 
 def run_parity_suite(dtype: torch.dtype, atol: float):
@@ -488,7 +663,9 @@ def main():
     subprocess.run(["cargo", "build", "--release"], cwd=ROOT, check=True)
     run_parity_suite(torch.float32, atol=1e-4)
     run_parity_suite(torch.bfloat16, atol=3e-2)
-    print("\nALL CROSS-VERIFICATION SUITES (F32 + BF16 + CLI + SERVER) PASSED!")
+    run_quantized_parity_suite("q8_0", fp32_min_cos=0.998)
+    run_quantized_parity_suite("q4_0", fp32_min_cos=0.90)
+    print("\nALL CROSS-VERIFICATION SUITES (F32 + BF16 + Q8_0 + Q4_0 + CLI + SERVER) PASSED!")
 
 
 if __name__ == "__main__":

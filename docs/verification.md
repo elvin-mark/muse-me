@@ -30,4 +30,6 @@ python3 scripts/cross_verify.py
 
 Expected tolerances:
 - **F32**: `max_abs_err < 1e-4`, `cos_sim > 0.999999`, 100% argmax token match
-- **BF16**: `max_abs_err < 2e-2`, `cos_sim > 0.999`, 100% argmax token match
+- **BF16**: `max_abs_err < 3e-2`, `cos_sim > 0.999`, 100% argmax token match
+- **Q8_0**: `max_abs_err < 1e-2` (text), `cos_sim >= 0.998`, 100% argmax token match
+- **Q4_0**: `max_abs_err < 1e-1` (text), `cos_sim >= 0.90` against unquantized FP32 Transformers

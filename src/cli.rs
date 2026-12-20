@@ -11,7 +11,9 @@ use crate::image::RgbImage;
 use crate::kernels::Device;
 use crate::model::sampler::SamplingParams;
 use crate::model::MuseGlimmerModel;
+use crate::muse_format::quantize_model_dir;
 use crate::server;
+use crate::tensor::DType;
 use crate::tokenizer::format_chat_template;
 
 /// Entry point for CLI argument dispatch.
@@ -25,9 +27,10 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         "run" => cmd_run(&args[1..]),
         "repl" => cmd_repl(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
+        "quantize" => cmd_quantize(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         other => Err(Error::InvalidArg(format!(
-            "unknown subcommand '{other}' (expected: run, repl, serve, verify)"
+            "unknown subcommand '{other}' (expected: run, repl, serve, quantize, verify)"
         ))),
     }
 }
@@ -36,10 +39,11 @@ fn print_usage() {
     println!(
         "muse-me — Zero-dependency Rust inference engine for Meta Muse-Glimmer-1.5-30B\n\n\
          USAGE:\n\
-           muse-me run    --model <DIR> --prompt <TEXT> [OPTIONS]\n\
-           muse-me repl   --model <DIR> [OPTIONS]\n\
-           muse-me serve  --model <DIR> [--host 127.0.0.1] [--port 8080] [OPTIONS]\n\
-           muse-me verify --model <DIR> --mode <MODE> [OPTIONS]\n\n\
+           muse-me run      --model <DIR> --prompt <TEXT> [OPTIONS]\n\
+           muse-me repl     --model <DIR> [OPTIONS]\n\
+           muse-me serve    --model <DIR> [--host 127.0.0.1] [--port 8080] [OPTIONS]\n\
+           muse-me quantize --input <HF_DIR> --output <OUT_DIR> --dtype <q8_0|q4_0>\n\
+           muse-me verify   --model <DIR> --mode <MODE> [OPTIONS]\n\n\
          COMMON OPTIONS:\n\
            --model <DIR>          Path to HuggingFace model directory (config.json + *.safetensors)\n\
            --device <cpu|cuda:N>  Execution device (default: cpu)\n\
@@ -407,6 +411,56 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
     let model = Arc::new(MuseGlimmerModel::load(&model_dir, device, threads)?);
     server::serve(model, model_name, &host, port)
+}
+
+fn cmd_quantize(args: &[String]) -> Result<()> {
+    let mut input_dir: Option<PathBuf> = None;
+    let mut output_dir: Option<PathBuf> = None;
+    let mut dtype_str = "q8_0".to_string();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" => input_dir = Some(PathBuf::from(next_arg(args, &mut i, "--input")?)),
+            "--output" | "-o" => {
+                output_dir = Some(PathBuf::from(next_arg(args, &mut i, "--output")?))
+            }
+            "--dtype" | "-t" => dtype_str = next_arg(args, &mut i, "--dtype")?.to_string(),
+            other => return Err(Error::InvalidArg(format!("unknown flag '{other}'"))),
+        }
+        i += 1;
+    }
+
+    let input_dir = input_dir.ok_or_else(|| Error::InvalidArg("--input is required".into()))?;
+    let output_dir = output_dir.ok_or_else(|| Error::InvalidArg("--output is required".into()))?;
+    let target_dtype = match dtype_str.to_ascii_lowercase().as_str() {
+        "q8" | "q8_0" => DType::Q8_0,
+        "q4" | "q4_0" => DType::Q4_0,
+        other => {
+            return Err(Error::InvalidArg(format!(
+                "unsupported quantize dtype '{other}' (expected q8_0 or q4_0)"
+            )))
+        }
+    };
+
+    let t0 = Instant::now();
+    let stats = quantize_model_dir(&input_dir, &output_dir, target_dtype)?;
+    let ratio = if stats.output_bytes > 0 {
+        stats.input_bytes as f64 / stats.output_bytes as f64
+    } else {
+        1.0
+    };
+    eprintln!(
+        "Quantized {}/{} tensors to {} in {:.2}s ({:.2} MB -> {:.2} MB, {:.2}x compression)",
+        stats.quantized_tensors,
+        stats.total_tensors,
+        target_dtype.as_str(),
+        t0.elapsed().as_secs_f64(),
+        stats.input_bytes as f64 / (1024.0 * 1024.0),
+        stats.output_bytes as f64 / (1024.0 * 1024.0),
+        ratio
+    );
+    Ok(())
 }
 
 /// Machine-readable tensor verification subcommand used by `scripts/cross_verify.py`.

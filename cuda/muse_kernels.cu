@@ -8,13 +8,39 @@
 
 namespace {
 
-__device__ __forceinline__ float load_weight(const void *w, uint32_t dtype, size_t idx) {
+__device__ __forceinline__ float load_weight(
+    const void *w,
+    uint32_t dtype,
+    size_t row,
+    int col,
+    int k
+) {
     if (dtype == MUSE_DTYPE_F32) {
-        return reinterpret_cast<const float *>(w)[idx];
+        return reinterpret_cast<const float *>(w)[row * static_cast<size_t>(k) + col];
     } else if (dtype == MUSE_DTYPE_BF16) {
-        return __bfloat162float(reinterpret_cast<const __nv_bfloat16 *>(w)[idx]);
+        return __bfloat162float(
+            reinterpret_cast<const __nv_bfloat16 *>(w)[row * static_cast<size_t>(k) + col]
+        );
     } else if (dtype == MUSE_DTYPE_F16) {
-        return __half2float(reinterpret_cast<const __half *>(w)[idx]);
+        return __half2float(
+            reinterpret_cast<const __half *>(w)[row * static_cast<size_t>(k) + col]
+        );
+    } else if (dtype == MUSE_DTYPE_Q8_0) {
+        size_t blocks_per_row = static_cast<size_t>(k >> 5);
+        size_t blk_idx = row * blocks_per_row + static_cast<size_t>(col >> 5);
+        const uint8_t *blk = reinterpret_cast<const uint8_t *>(w) + blk_idx * 36;
+        float scale = *reinterpret_cast<const float *>(blk);
+        int8_t q = static_cast<int8_t>(blk[4 + (col & 31)]);
+        return scale * static_cast<float>(q);
+    } else if (dtype == MUSE_DTYPE_Q4_0) {
+        size_t blocks_per_row = static_cast<size_t>(k >> 5);
+        size_t blk_idx = row * blocks_per_row + static_cast<size_t>(col >> 5);
+        const uint8_t *blk = reinterpret_cast<const uint8_t *>(w) + blk_idx * 20;
+        float scale = *reinterpret_cast<const float *>(blk);
+        int in_blk = col & 31;
+        uint8_t packed = blk[4 + (in_blk >> 1)];
+        int nib = (in_blk & 1) ? static_cast<int>(packed >> 4) : static_cast<int>(packed & 0x0F);
+        return scale * static_cast<float>(nib - 8);
     }
     return 0.0f;
 }
@@ -40,10 +66,9 @@ __global__ void kernel_gemv(
     if (row >= n) return;
 
     int lane = threadIdx.x;
-    size_t row_off = static_cast<size_t>(row) * static_cast<size_t>(k);
     float acc = 0.0f;
     for (int i = lane; i < k; i += 32) {
-        acc += x[i] * load_weight(w, w_dtype, row_off + static_cast<size_t>(i));
+        acc += x[i] * load_weight(w, w_dtype, static_cast<size_t>(row), i, k);
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
@@ -78,7 +103,7 @@ __global__ void kernel_gemm_tiled(
         tile_x[threadIdx.y][threadIdx.x] =
             (row_m < m && kx < k) ? x[static_cast<size_t>(row_m) * k + kx] : 0.0f;
         tile_w[threadIdx.y][threadIdx.x] =
-            (col_n < n && kw < k) ? load_weight(w, w_dtype, static_cast<size_t>(col_n) * k + kw) : 0.0f;
+            (col_n < n && kw < k) ? load_weight(w, w_dtype, static_cast<size_t>(col_n), kw, k) : 0.0f;
         __syncthreads();
 
         #pragma unroll

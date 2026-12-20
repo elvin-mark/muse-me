@@ -5,7 +5,7 @@ A **zero-dependency** Rust inference engine optimized specifically for Meta's **
 ## Highlights
 
 - **Zero external Rust crate dependencies** — pure Rust `std`, custom RFC 8259 JSON parser/serializer, zero-copy POSIX `mmap`, persistent worker thread pool, byte-level BPE tokenizer, PPM/BMP/Base64 image loader, and HTTP/1.1 + SSE server.
-- **Direct HuggingFace loading** — point directly at any HuggingFace Muse-Glimmer directory (`config.json`, single or sharded `*.safetensors` in `F32`, `F16`, or `BF16`, and `tokenizer.json`).
+- **Direct HuggingFace & quantized `.muse` loading** — load any HuggingFace Muse-Glimmer directory (`config.json`, single or sharded `*.safetensors` in `F32`, `F16`, or `BF16`, `tokenizer.json`) or quantize it offline with `muse-me quantize` into a compact `Q8_0` or `Q4_0` mmap-able `model.muse` checkpoint.
 - **Complete Muse-Glimmer-1.5-30B architecture** —
   - Language decoder: weightless embedding RMSNorm, centered `(1 + w)` pre/post-attention and pre/post-FFN RMSNorms (`rms_norm_eps` & `post_norm_eps`), decoupled `head_dim`, GQA (`32/2`), scaleless QK-norm + `qk_scale_factor`, per-layer NeoX RoPE / NoPE (`[Local, Local, Local, Global]`), bounded ring-buffer sliding-window KV cache, sigmoid output gate, SwiGLU MLP, final standard RMSNorm, `output_multiplier`, and tanh logit softcapping.
   - Multimodal perception pipeline: `smart_resize`, bilinear RGB resize/normalization, temporal frame padding, 3D patchification, ViT-G/14 encoder with bilinear positional embedding interpolation, 2D axial vision RoPE, alternating window/full attention, `merge_size × merge_size` pixel shuffle, 2-layer GELU vision adapter, vision projection, and weightless `perception_emb_norm`.

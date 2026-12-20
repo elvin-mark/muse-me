@@ -16,15 +16,28 @@ pub enum DType {
 }
 
 impl DType {
-    /// Parse a safetensors dtype string.
+    /// Parse a safetensors or `.muse` dtype string.
     pub fn from_safetensors(s: &str) -> Result<Self> {
         match s {
             "F32" => Ok(DType::F32),
             "F16" => Ok(DType::F16),
             "BF16" => Ok(DType::BF16),
+            "Q8_0" => Ok(DType::Q8_0),
+            "Q4_0" => Ok(DType::Q4_0),
             other => Err(Error::Safetensors(format!(
-                "unsupported safetensors dtype '{other}'"
+                "unsupported tensor dtype '{other}'"
             ))),
+        }
+    }
+
+    /// Canonical uppercase dtype name for `.muse` headers.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DType::F32 => "F32",
+            DType::F16 => "F16",
+            DType::BF16 => "BF16",
+            DType::Q8_0 => "Q8_0",
+            DType::Q4_0 => "Q4_0",
         }
     }
 

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result};
 use crate::json::JsonValue;
 use crate::mmap::MmapFile;
+use crate::muse_format::MUSE_MAGIC;
 use crate::tensor::{DType, TensorView};
 
 struct TensorEntry {
@@ -40,29 +41,51 @@ impl SafetensorsStore {
         for (shard_idx, spath) in shard_paths.iter().enumerate() {
             let mmap = MmapFile::open(spath)?;
             let bytes = mmap.as_slice();
-            if bytes.len() < 8 {
-                return Err(Error::Safetensors(format!(
-                    "file '{}' is too small to be a safetensors shard",
-                    spath.display()
-                )));
-            }
-            let header_len = u64::from_le_bytes(
-                bytes[0..8]
-                    .try_into()
-                    .map_err(|_| Error::Safetensors("invalid header length".into()))?,
-            ) as usize;
-            let data_base = 8usize
-                .checked_add(header_len)
-                .ok_or_else(|| Error::Safetensors("header length overflow".into()))?;
-            if data_base > bytes.len() {
-                return Err(Error::Safetensors(format!(
-                    "header extends past EOF in '{}'",
-                    spath.display()
-                )));
-            }
-
-            let header_str = std::str::from_utf8(&bytes[8..data_base])
-                .map_err(|e| Error::Safetensors(format!("header is not valid UTF-8: {e}")))?;
+            let (header_str, data_base) = if bytes.len() >= 16 && &bytes[0..8] == MUSE_MAGIC {
+                let header_len = u64::from_le_bytes(
+                    bytes[8..16]
+                        .try_into()
+                        .map_err(|_| Error::Safetensors("invalid .muse header length".into()))?,
+                ) as usize;
+                let header_end = 16usize
+                    .checked_add(header_len)
+                    .ok_or_else(|| Error::Safetensors(".muse header length overflow".into()))?;
+                let data_base = (header_end + 63) & !63;
+                if data_base > bytes.len() {
+                    return Err(Error::Safetensors(format!(
+                        ".muse header extends past EOF in '{}'",
+                        spath.display()
+                    )));
+                }
+                let s = std::str::from_utf8(&bytes[16..header_end]).map_err(|e| {
+                    Error::Safetensors(format!(".muse header is not valid UTF-8: {e}"))
+                })?;
+                (s, data_base)
+            } else {
+                if bytes.len() < 8 {
+                    return Err(Error::Safetensors(format!(
+                        "file '{}' is too small to be a safetensors shard",
+                        spath.display()
+                    )));
+                }
+                let header_len = u64::from_le_bytes(
+                    bytes[0..8]
+                        .try_into()
+                        .map_err(|_| Error::Safetensors("invalid header length".into()))?,
+                ) as usize;
+                let data_base = 8usize
+                    .checked_add(header_len)
+                    .ok_or_else(|| Error::Safetensors("header length overflow".into()))?;
+                if data_base > bytes.len() {
+                    return Err(Error::Safetensors(format!(
+                        "header extends past EOF in '{}'",
+                        spath.display()
+                    )));
+                }
+                let s = std::str::from_utf8(&bytes[8..data_base])
+                    .map_err(|e| Error::Safetensors(format!("header is not valid UTF-8: {e}")))?;
+                (s, data_base)
+            };
             let header_json = JsonValue::parse(header_str)?;
             let obj = header_json
                 .as_object()
@@ -164,24 +187,34 @@ impl SafetensorsStore {
     pub fn is_empty(&self) -> bool {
         self.tensors.is_empty()
     }
+
+    /// Return all indexed tensor names.
+    pub fn tensor_names(&self) -> Vec<String> {
+        self.tensors.keys().cloned().collect()
+    }
 }
 
 fn discover_shards(path: &Path) -> Result<Vec<PathBuf>> {
     if path.is_file() {
         return Ok(vec![path.to_path_buf()]);
     }
-    let mut files = Vec::new();
+    let mut muse_files = Vec::new();
+    let mut st_files = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         let p = entry.path();
-        if p.is_file()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e == "safetensors")
-        {
-            files.push(p);
+        if p.is_file() {
+            match p.extension().and_then(|e| e.to_str()) {
+                Some("muse") => muse_files.push(p),
+                Some("safetensors") => st_files.push(p),
+                _ => {}
+            }
         }
     }
-    files.sort();
-    Ok(files)
+    if !muse_files.is_empty() {
+        muse_files.sort();
+        return Ok(muse_files);
+    }
+    st_files.sort();
+    Ok(st_files)
 }
