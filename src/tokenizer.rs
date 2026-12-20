@@ -1,0 +1,314 @@
+//! Pure-Rust byte-level BPE tokenizer loading HuggingFace `tokenizer.json`.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use crate::error::{Error, Result};
+use crate::json::JsonValue;
+
+/// Byte-level BPE tokenizer with special token support.
+pub struct Tokenizer {
+    token_to_id: HashMap<String, u32>,
+    id_to_token: Vec<String>,
+    merges: HashMap<(String, String), usize>,
+    special_tokens: Vec<(String, u32)>,
+    byte_encoder: [char; 256],
+    byte_decoder: HashMap<char, u8>,
+}
+
+impl Tokenizer {
+    /// Load a HuggingFace `tokenizer.json` file.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)?;
+        let root = JsonValue::parse(&raw)?;
+        Self::from_json(&root)
+    }
+
+    /// Construct from a parsed `tokenizer.json` root object.
+    pub fn from_json(root: &JsonValue) -> Result<Self> {
+        let model = root
+            .get("model")
+            .ok_or_else(|| Error::Tokenizer("missing 'model' section in tokenizer.json".into()))?;
+        let vocab_obj = model
+            .get("vocab")
+            .and_then(JsonValue::as_object)
+            .ok_or_else(|| Error::Tokenizer("missing 'model.vocab' in tokenizer.json".into()))?;
+
+        let mut token_to_id = HashMap::with_capacity(vocab_obj.len());
+        let mut max_id = 0usize;
+        for (tok, id_val) in vocab_obj {
+            let id = id_val
+                .as_u64()
+                .ok_or_else(|| Error::Tokenizer(format!("invalid vocab id for '{tok}'")))?
+                as u32;
+            max_id = max_id.max(id as usize);
+            token_to_id.insert(tok.clone(), id);
+        }
+
+        let mut special_tokens = Vec::new();
+        if let Some(added) = root.get("added_tokens").and_then(JsonValue::as_array) {
+            for item in added {
+                if let (Some(content), Some(id)) = (
+                    item.get("content").and_then(JsonValue::as_str),
+                    item.get("id").and_then(JsonValue::as_u64),
+                ) {
+                    let id = id as u32;
+                    max_id = max_id.max(id as usize);
+                    token_to_id.insert(content.to_string(), id);
+                    special_tokens.push((content.to_string(), id));
+                }
+            }
+        }
+        // Match longest special tokens first.
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
+        let mut id_to_token = vec![String::new(); max_id + 1];
+        for (tok, &id) in &token_to_id {
+            id_to_token[id as usize] = tok.clone();
+        }
+
+        let mut merges = HashMap::new();
+        if let Some(merge_arr) = model.get("merges").and_then(JsonValue::as_array) {
+            for (rank, entry) in merge_arr.iter().enumerate() {
+                if let Some(s) = entry.as_str() {
+                    if let Some((a, b)) = s.split_once(' ') {
+                        merges.insert((a.to_string(), b.to_string()), rank);
+                    }
+                } else if let Some(pair) = entry.as_array() {
+                    if pair.len() == 2 {
+                        if let (Some(a), Some(b)) = (pair[0].as_str(), pair[1].as_str()) {
+                            merges.insert((a.to_string(), b.to_string()), rank);
+                        }
+                    }
+                }
+            }
+        }
+
+        let (byte_encoder, byte_decoder) = build_gpt2_byte_tables();
+
+        Ok(Self {
+            token_to_id,
+            id_to_token,
+            merges,
+            special_tokens,
+            byte_encoder,
+            byte_decoder,
+        })
+    }
+
+    /// Look up a token ID by exact string.
+    pub fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.token_to_id.get(token).copied()
+    }
+
+    /// Look up the raw vocabulary piece for `id`.
+    pub fn id_to_token(&self, id: u32) -> Option<&str> {
+        self.id_to_token.get(id as usize).map(String::as_str)
+    }
+
+    /// Encode text into token IDs, recognizing special tokens verbatim and applying byte-level BPE.
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            // Check if a special token starts at `cursor`
+            if let Some((sp_str, sp_id)) = self
+                .special_tokens
+                .iter()
+                .find(|(s, _)| !s.is_empty() && text[cursor..].starts_with(s.as_str()))
+            {
+                ids.push(*sp_id);
+                cursor += sp_str.len();
+                continue;
+            }
+
+            // Find next special token boundary
+            let mut next_sp = text.len();
+            for (sp_str, _) in &self.special_tokens {
+                if sp_str.is_empty() {
+                    continue;
+                }
+                if let Some(rel) = text[cursor..].find(sp_str.as_str()) {
+                    let abs = cursor + rel;
+                    if abs < next_sp {
+                        next_sp = abs;
+                    }
+                }
+            }
+
+            let chunk = &text[cursor..next_sp];
+            for piece in pre_tokenize(chunk) {
+                self.encode_piece(piece, &mut ids);
+            }
+            cursor = next_sp;
+        }
+        ids
+    }
+
+    /// Decode a sequence of token IDs back into a UTF-8 string.
+    pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            let Some(piece) = self.id_to_token(id) else {
+                continue;
+            };
+            if skip_special && self.special_tokens.iter().any(|(_, sid)| *sid == id) {
+                continue;
+            }
+            if self.special_tokens.iter().any(|(_, sid)| *sid == id) {
+                bytes.extend_from_slice(piece.as_bytes());
+                continue;
+            }
+            for ch in piece.chars() {
+                if let Some(&b) = self.byte_decoder.get(&ch) {
+                    bytes.push(b);
+                } else {
+                    let mut buf = [0u8; 4];
+                    bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Decode a single token ID into display text.
+    pub fn decode_token(&self, id: u32) -> String {
+        self.decode(&[id], false)
+    }
+
+    fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
+        if piece.is_empty() {
+            return;
+        }
+        let mut word: Vec<String> = piece
+            .as_bytes()
+            .iter()
+            .map(|&b| self.byte_encoder[b as usize].to_string())
+            .collect();
+
+        while word.len() > 1 {
+            let mut best_rank = usize::MAX;
+            let mut best_idx = None;
+            for i in 0..(word.len() - 1) {
+                if let Some(&rank) = self.merges.get(&(word[i].clone(), word[i + 1].clone())) {
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_idx = Some(i);
+                    }
+                }
+            }
+            let Some(idx) = best_idx else {
+                break;
+            };
+            let merged = format!("{}{}", word[idx], word[idx + 1]);
+            word[idx] = merged;
+            word.remove(idx + 1);
+        }
+
+        for sym in word {
+            if let Some(&id) = self.token_to_id.get(&sym) {
+                out.push(id);
+            }
+        }
+    }
+}
+
+/// Simple regex-free pre-tokenizer splitting on whitespace/punctuation runs (GPT-2/Llama style).
+fn pre_tokenize(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start = i;
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            while i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
+                i += 1;
+            }
+        } else {
+            if bytes[i] == b' ' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+            } else if i < bytes.len() && bytes[i].is_ascii_digit() {
+                while i < bytes.len() && bytes[i].is_ascii_digit() && (i - start) < 4 {
+                    i += 1;
+                }
+            } else if i == start {
+                // Advance one UTF-8 char
+                let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+        }
+        parts.push(&text[start..i]);
+    }
+    parts
+}
+
+fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
+    let mut bs: Vec<u8> = Vec::with_capacity(256);
+    bs.extend(b'!'..=b'~');
+    bs.extend(0xA1u8..=0xACu8);
+    bs.extend(0xAEu8..=0xFFu8);
+
+    let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
+    let mut n = 0u32;
+    for b in 0u8..=255u8 {
+        if !bs.contains(&b) {
+            bs.push(b);
+            cs.push(256 + n);
+            n += 1;
+        }
+    }
+
+    let mut enc = ['\0'; 256];
+    let mut dec = HashMap::with_capacity(256);
+    for (b, c) in bs.into_iter().zip(cs) {
+        let ch = char::from_u32(c).unwrap();
+        enc[b as usize] = ch;
+        dec.insert(ch, b);
+    }
+    (enc, dec)
+}
+
+/// Format a chat conversation using Muse-Glimmer's header chat template.
+pub fn format_chat_template(messages: &[(String, String)], add_generation_prompt: bool) -> String {
+    let mut out = String::from("<|begin_of_text|>");
+    for (role, content) in messages {
+        out.push_str("<|header_start|>");
+        out.push_str(role);
+        out.push_str("<|header_end|>\n\n");
+        out.push_str(content);
+        out.push_str("<|eot|>");
+    }
+    if add_generation_prompt {
+        out.push_str("<|header_start|>assistant<|header_end|>\n\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_and_decodes_bpe_with_special_tokens() {
+        let json = JsonValue::parse(
+            r#"{
+                "added_tokens": [{"id": 0, "content": "<|begin_of_text|>"}],
+                "model": {
+                    "vocab": {"h": 1, "i": 2, "hi": 3, "Ġ": 4},
+                    "merges": ["h i"]
+                }
+            }"#,
+        )
+        .unwrap();
+        let tok = Tokenizer::from_json(&json).unwrap();
+        let ids = tok.encode("<|begin_of_text|>hi");
+        assert_eq!(ids, vec![0, 3]);
+        assert_eq!(tok.decode(&ids, true), "hi");
+    }
+}

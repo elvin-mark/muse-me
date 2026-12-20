@@ -1,0 +1,259 @@
+//! Portable scalar compute kernels (also used as reference and fallback).
+
+use crate::tensor::{bf16_to_f32, f16_to_f32, BlockQ4_0, BlockQ8_0, DType};
+
+/// Accurate `erf(x)` via Abramowitz & Stegun 7.1.26 (max error < 1.5e-7, matches `libm::erff`).
+#[inline(always)]
+pub fn erff_approx(x: f32) -> f32 {
+    let sign = if x < 0.0 { -1.0f64 } else { 1.0f64 };
+    let ax = (x as f64).abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
+        + 0.254829592)
+        * t;
+    let y = 1.0 - poly * (-ax * ax).exp();
+    (sign * y) as f32
+}
+
+#[inline]
+pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut sum0 = 0.0f32;
+    let mut sum1 = 0.0f32;
+    let mut sum2 = 0.0f32;
+    let mut sum3 = 0.0f32;
+    let chunks = a.len() / 4;
+    for i in 0..chunks {
+        let base = i * 4;
+        sum0 += a[base] * b[base];
+        sum1 += a[base + 1] * b[base + 1];
+        sum2 += a[base + 2] * b[base + 2];
+        sum3 += a[base + 3] * b[base + 3];
+    }
+    let mut sum = (sum0 + sum1) + (sum2 + sum3);
+    for i in (chunks * 4)..a.len() {
+        sum += a[i] * b[i];
+    }
+    sum
+}
+
+#[inline]
+pub fn dot_f32_bytes_scalar(x: &[f32], w_bytes: &[u8], dtype: DType) -> f32 {
+    let k = x.len();
+    match dtype {
+        DType::F32 => {
+            let mut sum = 0.0f32;
+            for (i, chunk) in w_bytes.as_chunks::<4>().0.iter().take(k).enumerate() {
+                let w = f32::from_le_bytes(*chunk);
+                sum += x[i] * w;
+            }
+            sum
+        }
+        DType::BF16 => {
+            let mut sum = 0.0f32;
+            for (i, chunk) in w_bytes.as_chunks::<2>().0.iter().take(k).enumerate() {
+                let w = bf16_to_f32(u16::from_le_bytes(*chunk));
+                sum += x[i] * w;
+            }
+            sum
+        }
+        DType::F16 => {
+            let mut sum = 0.0f32;
+            for (i, chunk) in w_bytes.as_chunks::<2>().0.iter().take(k).enumerate() {
+                let w = f16_to_f32(u16::from_le_bytes(*chunk));
+                sum += x[i] * w;
+            }
+            sum
+        }
+        DType::Q8_0 => {
+            let bs = std::mem::size_of::<BlockQ8_0>();
+            let mut sum = 0.0f32;
+            for (b_idx, chunk) in w_bytes.chunks_exact(bs).enumerate() {
+                let scale = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let base = b_idx * 32;
+                let mut acc = 0.0f32;
+                for i in 0..32 {
+                    acc += x[base + i] * (chunk[4 + i] as i8) as f32;
+                }
+                sum += acc * scale;
+            }
+            sum
+        }
+        DType::Q4_0 => {
+            let bs = std::mem::size_of::<BlockQ4_0>();
+            let mut sum = 0.0f32;
+            for (b_idx, chunk) in w_bytes.chunks_exact(bs).enumerate() {
+                let scale = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                let base = b_idx * 32;
+                let mut acc = 0.0f32;
+                for i in 0..16 {
+                    let byte = chunk[4 + i];
+                    let lo = (byte & 0x0F) as i32 - 8;
+                    let hi = (byte >> 4) as i32 - 8;
+                    acc += x[base + 2 * i] * lo as f32 + x[base + 2 * i + 1] * hi as f32;
+                }
+                sum += acc * scale;
+            }
+            sum
+        }
+    }
+}
+
+/// Weightless RMSNorm: `out[i] = x[i] / sqrt(mean(x^2) + eps)` per row.
+pub fn rmsnorm_noscale(out: &mut [f32], x: &[f32], rows: usize, dim: usize, eps: f32) {
+    for r in 0..rows {
+        let xr = &x[r * dim..(r + 1) * dim];
+        let or = &mut out[r * dim..(r + 1) * dim];
+        let sum_sq: f64 = xr.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let inv_rms = 1.0f32 / ((sum_sq / dim as f64) as f32 + eps).sqrt();
+        for (dst, &src) in or.iter_mut().zip(xr.iter()) {
+            *dst = src * inv_rms;
+        }
+    }
+}
+
+/// Weightless RMSNorm in-place.
+pub fn rmsnorm_noscale_inplace(x: &mut [f32], rows: usize, dim: usize, eps: f32) {
+    for r in 0..rows {
+        let row = &mut x[r * dim..(r + 1) * dim];
+        let sum_sq: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let inv_rms = 1.0f32 / ((sum_sq / dim as f64) as f32 + eps).sqrt();
+        for v in row.iter_mut() {
+            *v *= inv_rms;
+        }
+    }
+}
+
+/// Centered RMSNorm (`(1 + w) * x / rms(x, eps)`), used for Muse-Glimmer layer norms.
+pub fn rmsnorm_1p(out: &mut [f32], x: &[f32], weight: &[f32], rows: usize, dim: usize, eps: f32) {
+    for r in 0..rows {
+        let xr = &x[r * dim..(r + 1) * dim];
+        let or = &mut out[r * dim..(r + 1) * dim];
+        let sum_sq: f64 = xr.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let inv_rms = 1.0f32 / ((sum_sq / dim as f64) as f32 + eps).sqrt();
+        for i in 0..dim {
+            or[i] = xr[i] * inv_rms * (1.0 + weight[i]);
+        }
+    }
+}
+
+/// Standard (non-centered) RMSNorm (`w * x / rms(x, eps)`), used for final model norm.
+pub fn rmsnorm(out: &mut [f32], x: &[f32], weight: &[f32], rows: usize, dim: usize, eps: f32) {
+    for r in 0..rows {
+        let xr = &x[r * dim..(r + 1) * dim];
+        let or = &mut out[r * dim..(r + 1) * dim];
+        let sum_sq: f64 = xr.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let inv_rms = 1.0f32 / ((sum_sq / dim as f64) as f32 + eps).sqrt();
+        for i in 0..dim {
+            or[i] = xr[i] * inv_rms * weight[i];
+        }
+    }
+}
+
+/// Standard LayerNorm `(x - mean) / sqrt(var + eps) * w + b`, used in vision tower.
+pub fn layernorm(
+    out: &mut [f32],
+    x: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    rows: usize,
+    dim: usize,
+    eps: f32,
+) {
+    for r in 0..rows {
+        let xr = &x[r * dim..(r + 1) * dim];
+        let or = &mut out[r * dim..(r + 1) * dim];
+        let mean: f64 = xr.iter().map(|&v| v as f64).sum::<f64>() / dim as f64;
+        let var: f64 = xr
+            .iter()
+            .map(|&v| {
+                let d = v as f64 - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / dim as f64;
+        let inv_std = 1.0f32 / (var as f32 + eps).sqrt();
+        let mean_f32 = mean as f32;
+        for i in 0..dim {
+            or[i] = (xr[i] - mean_f32) * inv_std * weight[i] + bias[i];
+        }
+    }
+}
+
+/// SwiGLU in-place: `gate[i] = silu(gate[i]) * up[i]`.
+pub fn swiglu_inplace(gate: &mut [f32], up: &[f32]) {
+    debug_assert_eq!(gate.len(), up.len());
+    for (g, &u) in gate.iter_mut().zip(up.iter()) {
+        let v = *g;
+        *g = (v / (1.0 + (-v).exp())) * u;
+    }
+}
+
+/// Exact GELU in-place: `0.5 * x * (1 + erf(x / sqrt(2)))`.
+pub fn exact_gelu_inplace(x: &mut [f32]) {
+    const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    for v in x.iter_mut() {
+        let val = *v;
+        *v = 0.5 * val * (1.0 + erff_approx(val * INV_SQRT2));
+    }
+}
+
+/// Sigmoid output gate: `out[i] *= 1 / (1 + exp(-gate[i]))`.
+pub fn sigmoid_gate_inplace(out: &mut [f32], gate: &[f32]) {
+    debug_assert_eq!(out.len(), gate.len());
+    for (o, &g) in out.iter_mut().zip(gate.iter()) {
+        *o *= 1.0 / (1.0 + (-g).exp());
+    }
+}
+
+/// Element-wise `dst[i] += src[i]`.
+pub fn vec_add_inplace(dst: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += s;
+    }
+}
+
+/// Element-wise `dst[i] *= scale`.
+pub fn vec_scale_inplace(dst: &mut [f32], scale: f32) {
+    for d in dst.iter_mut() {
+        *d *= scale;
+    }
+}
+
+/// Numerically stable softmax in-place.
+pub fn softmax_inplace(x: &mut [f32]) {
+    if x.is_empty() {
+        return;
+    }
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in x.iter() {
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    let mut sum = 0.0f32;
+    for v in x.iter_mut() {
+        let e = (*v - max_v).exp();
+        *v = e;
+        sum += e;
+    }
+    if sum > 0.0 {
+        let inv = 1.0 / sum;
+        for v in x.iter_mut() {
+            *v *= inv;
+        }
+    }
+}
+
+/// Apply `output_multiplier` and optional Gemma-style tanh logit softcapping.
+pub fn logit_softcap_inplace(logits: &mut [f32], output_multiplier: f32, softcap: f32) {
+    if softcap > 0.0 {
+        let inv_cap = output_multiplier / softcap;
+        for v in logits.iter_mut() {
+            *v = softcap * (*v * inv_cap).tanh();
+        }
+    } else if (output_multiplier - 1.0).abs() > f32::EPSILON {
+        vec_scale_inplace(logits, output_multiplier);
+    }
+}

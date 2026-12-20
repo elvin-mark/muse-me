@@ -1,0 +1,146 @@
+//! Token sampling strategies: greedy, temperature, top-k, top-p (nucleus), and repetition penalty.
+
+/// Autoregressive sampling parameters.
+#[derive(Debug, Clone)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub repeat_penalty: f32,
+    pub repeat_last_n: usize,
+    pub seed: u64,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 0.9,
+            top_k: 40,
+            repeat_penalty: 1.0,
+            repeat_last_n: 64,
+            seed: 42,
+        }
+    }
+}
+
+/// Deterministic xorshift64* PRNG (zero external dependencies).
+pub struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
+        }
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    #[inline]
+    pub fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+}
+
+/// Apply repetition penalty in-place for recently generated tokens.
+pub fn apply_repeat_penalty(logits: &mut [f32], recent: &[u32], penalty: f32, last_n: usize) {
+    if penalty <= 1.0 || recent.is_empty() {
+        return;
+    }
+    let start = recent.len().saturating_sub(last_n);
+    for &tid in &recent[start..] {
+        let idx = tid as usize;
+        if idx < logits.len() {
+            if logits[idx] > 0.0 {
+                logits[idx] /= penalty;
+            } else {
+                logits[idx] *= penalty;
+            }
+        }
+    }
+}
+
+/// Sample the next token ID from `logits`.
+pub fn sample_token(logits: &mut [f32], params: &SamplingParams, rng: &mut Rng) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    if params.temperature <= 1e-6 {
+        let mut best_i = 0usize;
+        let mut best_v = logits[0];
+        for (i, &v) in logits.iter().enumerate().skip(1) {
+            if v > best_v {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        return best_i as u32;
+    }
+
+    let inv_t = 1.0 / params.temperature;
+    let mut max_v = f32::NEG_INFINITY;
+    for v in logits.iter_mut() {
+        *v *= inv_t;
+        if *v > max_v {
+            max_v = *v;
+        }
+    }
+
+    let mut candidates: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i, (v - max_v).exp()))
+        .collect();
+
+    let top_k = if params.top_k > 0 && params.top_k < candidates.len() {
+        params.top_k
+    } else {
+        candidates.len()
+    };
+
+    candidates.select_nth_unstable_by(top_k - 1, |a, b| b.1.total_cmp(&a.1));
+    candidates.truncate(top_k);
+    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+
+    let total: f32 = candidates.iter().map(|(_, p)| *p).sum();
+    if total <= 0.0 {
+        return candidates[0].0 as u32;
+    }
+
+    let top_p = params.top_p.clamp(1e-6, 1.0);
+    let mut cum = 0.0f32;
+    let mut cut = candidates.len();
+    for (idx, (_, p)) in candidates.iter_mut().enumerate() {
+        *p /= total;
+        cum += *p;
+        if cum >= top_p {
+            cut = idx + 1;
+            break;
+        }
+    }
+    candidates.truncate(cut);
+
+    let r = rng.next_f32() * cum;
+    let mut acc = 0.0f32;
+    for &(tok, p) in &candidates {
+        acc += p;
+        if r <= acc {
+            return tok as u32;
+        }
+    }
+    candidates.last().map_or(0, |&(t, _)| t as u32)
+}

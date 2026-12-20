@@ -1,0 +1,66 @@
+# CLI, REPL, and OpenAI HTTP API
+
+## CLI Subcommands
+
+### `run` — One-line Inference
+
+```bash
+muse-me run --model <DIR> --prompt <TEXT> [OPTIONS]
+```
+
+Options:
+- `--model, -m <DIR>`: HuggingFace model directory
+- `--prompt, -p <TEXT>`: Input prompt
+- `--image, -i <PATH>`: Optional PPM (`P6`/`P3`) or 24/32-bit BMP image
+- `--device <cpu|cuda:N>`: Target device (default `cpu`)
+- `--threads <N>`: CPU thread count (`0` = auto)
+- `--max-tokens <N>`: Maximum generated tokens (default `128`)
+- `--temperature <F>`: Sampling temperature (`0.0` = greedy)
+- `--top-p <F>`: Nucleus sampling threshold (default `0.9`)
+- `--top-k <N>`: Top-k sampling limit (default `40`)
+- `--repeat-penalty <F>`: Repetition penalty (default `1.0`)
+- `--seed <N>`: RNG seed (default `42`)
+- `--raw`: Skip Muse-Glimmer chat template wrapping
+
+### `repl` — Interactive Multi-Turn Chat
+
+```bash
+muse-me repl --model <DIR> [--temperature 0.7] [--max-tokens 256]
+```
+
+Reuses the KV cache across turns. Supported commands:
+- `/image <PATH>`: Attach an image to the next user turn
+- `/reset`: Clear the KV cache and start a fresh conversation
+- `/help`: Show available commands
+- `/quit` / `/exit`: Exit the REPL
+
+### `serve` — OpenAI-Compatible HTTP/1.1 + SSE Server
+
+```bash
+muse-me serve --model <DIR> --host 127.0.0.1 --port 8080 --model-name Muse-Glimmer-1.5-30B
+```
+
+#### Endpoints
+
+- **`GET /health`** — Returns server status, active backend, and vision availability.
+- **`GET /v1/models`** — Returns OpenAI model list JSON.
+- **`POST /v1/completions`** — Legacy text completions (`prompt`, `max_tokens`, `temperature`, `top_p`, `stream`).
+- **`POST /v1/chat/completions`** — Chat completions (`messages`, `max_tokens`, `temperature`, `top_p`, `stream`).
+  - Supports both plain string `content` and multimodal content arrays:
+    ```json
+    {
+      "model": "Muse-Glimmer-1.5-30B",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/bmp;base64,..."}},
+            {"type": "text", "text": "What is in this image?"}
+          ]
+        }
+      ],
+      "max_tokens": 128,
+      "stream": true
+    }
+    ```
+  - When `stream: true`, emits standard `text/event-stream` SSE chunks (`chat.completion.chunk`) terminated by `data: [DONE]`.

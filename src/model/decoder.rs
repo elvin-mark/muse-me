@@ -1,0 +1,575 @@
+//! Muse-Glimmer-1.5-30B language model decoder forward pass.
+//!
+//! Implements the exact `MuseGlimmerForConditionalGeneration` text architecture:
+//! - Weightless RMSNorm on token embeddings
+//! - Centered `(1 + w)` RMSNorm for pre/post-attention and pre/post-FFN
+//! - Decoupled `head_dim`, GQA, scaleless QK-norm with `qk_scale_factor`
+//! - Per-layer NeoX RoPE / NoPE (`layer_rope_theta`)
+//! - Per-layer sliding-window or full causal attention (`layer_types`)
+//! - Sigmoid output gate (`gate_proj`)
+//! - SwiGLU MLP
+//! - Final standard RMSNorm, LM head (tied or untied), `output_multiplier`, and tanh softcap
+
+use crate::config::TextConfig;
+use crate::error::{Error, Result};
+use crate::kernels::{scalar, Backend};
+use crate::model::kv_cache::KvCache;
+use crate::safetensors::SafetensorsStore;
+use crate::tensor::TensorView;
+
+/// Pre-materialized 1D norm weights for a single decoder layer (tiny memory footprint).
+pub struct DecoderLayerNorms {
+    pub input_layernorm: Vec<f32>,
+    pub post_attention_layernorm: Vec<f32>,
+    pub pre_feedforward_layernorm: Vec<f32>,
+    pub post_feedforward_layernorm: Vec<f32>,
+}
+
+/// Precomputed `cos`/`sin` NeoX RoPE table for a given `theta`.
+struct RopeCache {
+    theta: f32,
+    head_dim: usize,
+    max_pos: usize,
+    cos: Vec<f32>, // [max_pos, head_dim / 2]
+    sin: Vec<f32>, // [max_pos, head_dim / 2]
+}
+
+impl RopeCache {
+    fn new(theta: f32, head_dim: usize, max_pos: usize) -> Self {
+        let half = head_dim / 2;
+        let mut cos = vec![0.0f32; max_pos * half];
+        let mut sin = vec![0.0f32; max_pos * half];
+        let inv_freqs: Vec<f64> = (0..half)
+            .map(|j| 1.0 / (theta as f64).powf((2 * j) as f64 / head_dim as f64))
+            .collect();
+        for pos in 0..max_pos {
+            let p = pos as f64;
+            let row = pos * half;
+            for j in 0..half {
+                let angle = p * inv_freqs[j];
+                cos[row + j] = angle.cos() as f32;
+                sin[row + j] = angle.sin() as f32;
+            }
+        }
+        Self {
+            theta,
+            head_dim,
+            max_pos,
+            cos,
+            sin,
+        }
+    }
+
+    #[inline]
+    fn apply(&self, vec: &mut [f32], num_heads: usize, pos: usize) {
+        let half = self.head_dim / 2;
+        if pos < self.max_pos {
+            let crow = &self.cos[pos * half..(pos + 1) * half];
+            let srow = &self.sin[pos * half..(pos + 1) * half];
+            for h in 0..num_heads {
+                let vh = &mut vec[h * self.head_dim..(h + 1) * self.head_dim];
+                for j in 0..half {
+                    let x0 = vh[j];
+                    let x1 = vh[j + half];
+                    let c = crow[j];
+                    let s = srow[j];
+                    vh[j] = x0 * c - x1 * s;
+                    vh[j + half] = x1 * c + x0 * s;
+                }
+            }
+        } else {
+            apply_rope_neox_dynamic(vec, num_heads, self.head_dim, pos, self.theta);
+        }
+    }
+}
+
+fn apply_rope_neox_dynamic(
+    vec: &mut [f32],
+    num_heads: usize,
+    head_dim: usize,
+    pos: usize,
+    theta: f32,
+) {
+    let half = head_dim / 2;
+    let p = pos as f64;
+    for h in 0..num_heads {
+        let vh = &mut vec[h * head_dim..(h + 1) * head_dim];
+        for j in 0..half {
+            let inv_freq = 1.0 / (theta as f64).powf((2 * j) as f64 / head_dim as f64);
+            let angle = p * inv_freq;
+            let c = angle.cos() as f32;
+            let s = angle.sin() as f32;
+            let x0 = vh[j];
+            let x1 = vh[j + half];
+            vh[j] = x0 * c - x1 * s;
+            vh[j + half] = x1 * c + x0 * s;
+        }
+    }
+}
+
+/// Reusable scratch buffers to avoid heap allocations during decode steps.
+pub struct DecoderScratch {
+    pub x: Vec<f32>,
+    pub norm_x: Vec<f32>,
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub attn_gate: Vec<f32>,
+    pub attn_out: Vec<f32>,
+    pub proj_out: Vec<f32>,
+    pub mlp_gate: Vec<f32>,
+    pub mlp_up: Vec<f32>,
+    pub mlp_down: Vec<f32>,
+    pub scores: Vec<f32>,
+}
+
+impl DecoderScratch {
+    pub fn new() -> Self {
+        Self {
+            x: Vec::new(),
+            norm_x: Vec::new(),
+            q: Vec::new(),
+            k: Vec::new(),
+            v: Vec::new(),
+            attn_gate: Vec::new(),
+            attn_out: Vec::new(),
+            proj_out: Vec::new(),
+            mlp_gate: Vec::new(),
+            mlp_up: Vec::new(),
+            mlp_down: Vec::new(),
+            scores: Vec::new(),
+        }
+    }
+
+    fn ensure(&mut self, cfg: &TextConfig, seq_len: usize, max_kv_len: usize) {
+        let h = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let inter = cfg.intermediate_size;
+        self.x.resize(seq_len * h, 0.0);
+        self.norm_x.resize(seq_len * h, 0.0);
+        self.q.resize(seq_len * q_dim, 0.0);
+        self.k.resize(seq_len * kv_dim, 0.0);
+        self.v.resize(seq_len * kv_dim, 0.0);
+        self.attn_gate.resize(seq_len * q_dim, 0.0);
+        self.attn_out.resize(seq_len * q_dim, 0.0);
+        self.proj_out.resize(seq_len * h, 0.0);
+        self.mlp_gate.resize(seq_len * inter, 0.0);
+        self.mlp_up.resize(seq_len * inter, 0.0);
+        self.mlp_down.resize(seq_len * h, 0.0);
+        self.scores.resize(max_kv_len.max(1), 0.0);
+    }
+}
+
+impl Default for DecoderScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Loaded Muse-Glimmer language decoder state (norm caches + RoPE tables).
+pub struct TextDecoder {
+    pub layer_norms: Vec<DecoderLayerNorms>,
+    pub final_norm: Vec<f32>,
+    rope_caches: Vec<RopeCache>,
+}
+
+impl TextDecoder {
+    /// Validate required weights and pre-materialize 1D norm vectors & RoPE tables.
+    pub fn load(cfg: &TextConfig, store: &SafetensorsStore) -> Result<Self> {
+        let mut layer_norms = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            let input_layernorm =
+                get_text_tensor(store, &format!("layers.{l}.input_layernorm.weight"))?.to_f32_vec();
+            let post_attention_layernorm = get_text_tensor(
+                store,
+                &format!("layers.{l}.post_attention_layernorm.weight"),
+            )?
+            .to_f32_vec();
+            let pre_feedforward_layernorm = get_text_tensor(
+                store,
+                &format!("layers.{l}.pre_feedforward_layernorm.weight"),
+            )?
+            .to_f32_vec();
+            let post_feedforward_layernorm = get_text_tensor(
+                store,
+                &format!("layers.{l}.post_feedforward_layernorm.weight"),
+            )?
+            .to_f32_vec();
+            layer_norms.push(DecoderLayerNorms {
+                input_layernorm,
+                post_attention_layernorm,
+                pre_feedforward_layernorm,
+                post_feedforward_layernorm,
+            });
+        }
+        let final_norm = get_text_tensor(store, "norm.weight")?.to_f32_vec();
+
+        // Precompute RoPE tables for each unique positive theta (up to 4096 positions initially).
+        let table_len = cfg.max_position_embeddings.clamp(64, 4096);
+        let mut rope_caches: Vec<RopeCache> = Vec::new();
+        for &theta in &cfg.layer_rope_theta {
+            if theta > 0.0 && !rope_caches.iter().any(|c| (c.theta - theta).abs() < 1e-3) {
+                rope_caches.push(RopeCache::new(theta, cfg.head_dim, table_len));
+            }
+        }
+
+        Ok(Self {
+            layer_norms,
+            final_norm,
+            rope_caches,
+        })
+    }
+
+    /// Embed `tokens` into `out[tokens.len(), hidden_size]` with weightless RMSNorm.
+    pub fn embed_tokens(
+        &self,
+        cfg: &TextConfig,
+        store: &SafetensorsStore,
+        backend: &Backend,
+        tokens: &[u32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        let wte = get_text_tensor(store, "embed_tokens.weight")?;
+        backend.embedding_lookup(out, tokens, &wte, cfg.hidden_size);
+        scalar::rmsnorm_noscale_inplace(out, tokens.len(), cfg.hidden_size, cfg.rms_norm_eps);
+        Ok(())
+    }
+
+    /// Run forward pass for token IDs starting at `start_pos`, writing last-token logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens(
+        &self,
+        cfg: &TextConfig,
+        store: &SafetensorsStore,
+        backend: &Backend,
+        kv: &mut KvCache,
+        scratch: &mut DecoderScratch,
+        tokens: &[u32],
+        start_pos: usize,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
+        if tokens.is_empty() {
+            return Err(Error::Model("empty token sequence".into()));
+        }
+        let seq_len = tokens.len();
+        scratch.ensure(cfg, seq_len, start_pos + seq_len);
+        self.embed_tokens(cfg, store, backend, tokens, &mut scratch.x)?;
+        self.forward_hidden(
+            cfg, store, backend, kv, scratch, seq_len, start_pos, out_logits,
+        )
+    }
+
+    /// Run forward pass for pre-computed input embeddings `[seq_len, hidden_size]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_embeddings(
+        &self,
+        cfg: &TextConfig,
+        store: &SafetensorsStore,
+        backend: &Backend,
+        kv: &mut KvCache,
+        scratch: &mut DecoderScratch,
+        embeddings: &[f32],
+        seq_len: usize,
+        start_pos: usize,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
+        if seq_len == 0 || embeddings.len() != seq_len * cfg.hidden_size {
+            return Err(Error::Model("invalid input embeddings shape".into()));
+        }
+        scratch.ensure(cfg, seq_len, start_pos + seq_len);
+        scratch.x.copy_from_slice(embeddings);
+        self.forward_hidden(
+            cfg, store, backend, kv, scratch, seq_len, start_pos, out_logits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_hidden(
+        &self,
+        cfg: &TextConfig,
+        store: &SafetensorsStore,
+        backend: &Backend,
+        kv: &mut KvCache,
+        scratch: &mut DecoderScratch,
+        seq_len: usize,
+        start_pos: usize,
+        out_logits: &mut [f32],
+    ) -> Result<()> {
+        let h = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let inter = cfg.intermediate_size;
+        let attn_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
+        let gqa_group = cfg.num_attention_heads / cfg.num_key_value_heads;
+
+        for l in 0..cfg.num_hidden_layers {
+            let norms = &self.layer_norms[l];
+
+            // 1. Pre-attention centered RMSNorm (1 + weight)
+            scalar::rmsnorm_1p(
+                &mut scratch.norm_x,
+                &scratch.x,
+                &norms.input_layernorm,
+                seq_len,
+                h,
+                cfg.rms_norm_eps,
+            );
+
+            // 2. Q, K, V, Gate projections
+            let wq = get_text_tensor(store, &format!("layers.{l}.self_attn.q_proj.weight"))?;
+            let wk = get_text_tensor(store, &format!("layers.{l}.self_attn.k_proj.weight"))?;
+            let wv = get_text_tensor(store, &format!("layers.{l}.self_attn.v_proj.weight"))?;
+            let wg = get_text_tensor(store, &format!("layers.{l}.self_attn.gate_proj.weight"))?;
+
+            backend.gemm(
+                &mut scratch.q,
+                &scratch.norm_x,
+                &wq,
+                None,
+                seq_len,
+                q_dim,
+                h,
+            )?;
+            backend.gemm(
+                &mut scratch.k,
+                &scratch.norm_x,
+                &wk,
+                None,
+                seq_len,
+                kv_dim,
+                h,
+            )?;
+            backend.gemm(
+                &mut scratch.v,
+                &scratch.norm_x,
+                &wv,
+                None,
+                seq_len,
+                kv_dim,
+                h,
+            )?;
+            backend.gemm(
+                &mut scratch.attn_gate,
+                &scratch.norm_x,
+                &wg,
+                None,
+                seq_len,
+                q_dim,
+                h,
+            )?;
+
+            // 3. Scaleless QK-Norm + qk_scale_factor on Q
+            scalar::rmsnorm_noscale_inplace(
+                &mut scratch.q,
+                seq_len * cfg.num_attention_heads,
+                cfg.head_dim,
+                cfg.rms_norm_eps,
+            );
+            scalar::vec_scale_inplace(&mut scratch.q, cfg.qk_scale_factor);
+            scalar::rmsnorm_noscale_inplace(
+                &mut scratch.k,
+                seq_len * cfg.num_key_value_heads,
+                cfg.head_dim,
+                cfg.rms_norm_eps,
+            );
+
+            // 4. Optional NeoX RoPE (skipped on NoPE layers where rope_theta == 0)
+            let theta = cfg.layer_rope_theta[l];
+            if theta > 0.0 {
+                let cache = self
+                    .rope_caches
+                    .iter()
+                    .find(|c| (c.theta - theta).abs() < 1e-3);
+                for t in 0..seq_len {
+                    let pos = start_pos + t;
+                    let qt = &mut scratch.q[t * q_dim..(t + 1) * q_dim];
+                    let kt = &mut scratch.k[t * kv_dim..(t + 1) * kv_dim];
+                    if let Some(rc) = cache {
+                        rc.apply(qt, cfg.num_attention_heads, pos);
+                        rc.apply(kt, cfg.num_key_value_heads, pos);
+                    } else {
+                        apply_rope_neox_dynamic(
+                            qt,
+                            cfg.num_attention_heads,
+                            cfg.head_dim,
+                            pos,
+                            theta,
+                        );
+                        apply_rope_neox_dynamic(
+                            kt,
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                            pos,
+                            theta,
+                        );
+                    }
+                }
+            }
+
+            // 5 & 6. Store K, V into layer KV cache and run causal GQA attention per token
+            // (interleaved per token so sliding-window ring buffers never overwrite earlier positions
+            // before those positions attend to their own window).
+            for t in 0..seq_len {
+                let q_pos = start_pos + t;
+                kv.store(
+                    l,
+                    q_pos,
+                    &scratch.k[t * kv_dim..(t + 1) * kv_dim],
+                    &scratch.v[t * kv_dim..(t + 1) * kv_dim],
+                );
+                let k_start = kv.k_start(l, q_pos);
+                let kv_len = q_pos - k_start + 1;
+                let qt = &scratch.q[t * q_dim..(t + 1) * q_dim];
+                let out_t = &mut scratch.attn_out[t * q_dim..(t + 1) * q_dim];
+
+                for head in 0..cfg.num_attention_heads {
+                    let kv_head = head / gqa_group;
+                    let qh = &qt[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+                    let scores = &mut scratch.scores[..kv_len];
+
+                    for (i, s) in scores.iter_mut().enumerate() {
+                        let k_row = kv.k_at(l, k_start + i);
+                        let kh = &k_row[kv_head * cfg.head_dim..(kv_head + 1) * cfg.head_dim];
+                        *s = backend.dot_f32(qh, kh) * attn_scale;
+                    }
+                    scalar::softmax_inplace(scores);
+
+                    let oh = &mut out_t[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+                    oh.fill(0.0);
+                    for (i, &p) in scores.iter().enumerate() {
+                        let v_row = kv.v_at(l, k_start + i);
+                        let vh = &v_row[kv_head * cfg.head_dim..(kv_head + 1) * cfg.head_dim];
+                        backend.axpy_f32(oh, vh, p);
+                    }
+                }
+            }
+
+            // 7. Sigmoid output gate
+            scalar::sigmoid_gate_inplace(&mut scratch.attn_out, &scratch.attn_gate);
+
+            // 8. Output projection
+            let wo = get_text_tensor(store, &format!("layers.{l}.self_attn.o_proj.weight"))?;
+            backend.gemm(
+                &mut scratch.proj_out,
+                &scratch.attn_out,
+                &wo,
+                None,
+                seq_len,
+                h,
+                q_dim,
+            )?;
+
+            // 9. Post-attention centered RMSNorm (post_norm_eps) + residual
+            scalar::rmsnorm_1p(
+                &mut scratch.norm_x,
+                &scratch.proj_out,
+                &norms.post_attention_layernorm,
+                seq_len,
+                h,
+                cfg.post_norm_eps,
+            );
+            scalar::vec_add_inplace(&mut scratch.x, &scratch.norm_x);
+
+            // 10. Pre-FFN centered RMSNorm (rms_norm_eps)
+            scalar::rmsnorm_1p(
+                &mut scratch.norm_x,
+                &scratch.x,
+                &norms.pre_feedforward_layernorm,
+                seq_len,
+                h,
+                cfg.rms_norm_eps,
+            );
+
+            // 11. SwiGLU MLP
+            let w_mg = get_text_tensor(store, &format!("layers.{l}.mlp.gate_proj.weight"))?;
+            let w_mu = get_text_tensor(store, &format!("layers.{l}.mlp.up_proj.weight"))?;
+            let w_md = get_text_tensor(store, &format!("layers.{l}.mlp.down_proj.weight"))?;
+            backend.gemm(
+                &mut scratch.mlp_gate,
+                &scratch.norm_x,
+                &w_mg,
+                None,
+                seq_len,
+                inter,
+                h,
+            )?;
+            backend.gemm(
+                &mut scratch.mlp_up,
+                &scratch.norm_x,
+                &w_mu,
+                None,
+                seq_len,
+                inter,
+                h,
+            )?;
+            scalar::swiglu_inplace(&mut scratch.mlp_gate, &scratch.mlp_up);
+            backend.gemm(
+                &mut scratch.mlp_down,
+                &scratch.mlp_gate,
+                &w_md,
+                None,
+                seq_len,
+                h,
+                inter,
+            )?;
+
+            // 12. Post-FFN centered RMSNorm (post_norm_eps) + residual
+            scalar::rmsnorm_1p(
+                &mut scratch.norm_x,
+                &scratch.mlp_down,
+                &norms.post_feedforward_layernorm,
+                seq_len,
+                h,
+                cfg.post_norm_eps,
+            );
+            scalar::vec_add_inplace(&mut scratch.x, &scratch.norm_x);
+        }
+
+        kv.set_current_pos(start_pos + seq_len);
+
+        // Final standard (non-centered) RMSNorm on last token
+        let last_x = &scratch.x[(seq_len - 1) * h..seq_len * h];
+        let last_norm = &mut scratch.norm_x[..h];
+        scalar::rmsnorm(last_norm, last_x, &self.final_norm, 1, h, cfg.rms_norm_eps);
+
+        // LM head (or tied embed_tokens.weight)
+        let w_lm = store
+            .get_any(&[
+                "lm_head.weight",
+                "model.language_model.lm_head.weight",
+                "language_model.lm_head.weight",
+                "model.language_model.embed_tokens.weight",
+                "language_model.embed_tokens.weight",
+                "embed_tokens.weight",
+            ])
+            .ok_or_else(|| Error::Model("missing lm_head.weight / embed_tokens.weight".into()))?;
+
+        backend.gemm(
+            &mut out_logits[..cfg.vocab_size],
+            last_norm,
+            &w_lm,
+            None,
+            1,
+            cfg.vocab_size,
+            h,
+        )?;
+
+        // Pre-scale by output_multiplier and apply Gemma-style tanh softcap
+        scalar::logit_softcap_inplace(
+            &mut out_logits[..cfg.vocab_size],
+            cfg.output_multiplier,
+            cfg.final_logit_softcapping,
+        );
+        Ok(())
+    }
+}
+
+pub fn get_text_tensor<'a>(store: &'a SafetensorsStore, suffix: &str) -> Result<TensorView<'a>> {
+    let c1 = format!("model.language_model.{suffix}");
+    let c2 = format!("language_model.{suffix}");
+    let c3 = format!("model.{suffix}");
+    store
+        .get_any(&[c1.as_str(), c2.as_str(), c3.as_str(), suffix])
+        .ok_or_else(|| Error::Model(format!("missing text weight tensor '{suffix}'")))
+}

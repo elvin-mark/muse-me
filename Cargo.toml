@@ -1,0 +1,20 @@
+[package]
+name = "muse-me"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust inference engine optimized for Meta's Muse-Glimmer-1.5-30B multimodal LLM"
+license = "MIT"
+readme = "README.md"
+
+[features]
+default = []
+cuda = []
+
+[dependencies]
+# Zero external dependencies — pure Rust std + platform SIMD + optional CUDA C++ kernels.
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

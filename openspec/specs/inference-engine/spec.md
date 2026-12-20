@@ -1,0 +1,48 @@
+# inference-engine Specification
+
+## Purpose
+
+Define the functional, numerical, performance, and interface requirements for the `muse-me` Rust inference engine targeting `meta-models/Muse-Glimmer-1.5-30B` across CPU and GPU backends, including full multimodal vision/video support, CLI, REPL, and OpenAI-compatible HTTP serving.
+
+## Requirements
+
+### Requirement: Zero-Dependency Core Architecture and HuggingFace Model Loading
+The inference engine MUST be implemented in Rust (2021 edition) with zero external crate dependencies in the default build, and MUST load standard HuggingFace Muse-Glimmer directories (`config.json`, single or sharded `*.safetensors`, `tokenizer.json`) via memory mapping.
+
+#### Scenario: Load HuggingFace safetensors directory
+- **WHEN** the engine is given a directory containing `config.json` and one or more `.safetensors` files (in `F32`, `F16`, or `BF16`)
+- **THEN** it parses the text and vision configs, mmaps all safetensors shards, indexes tensors by name (supporting both `model.*` and unprefixed keys), and initializes the model without copying weights into heap memory.
+
+### Requirement: Muse-Glimmer Language Model Forward Pass
+The language model decoder MUST implement the exact `MuseGlimmerForConditionalGeneration` text architecture: weightless RMSNorm after token embeddings, centered `1 + weight` RMSNorm for pre/post-attention and pre/post-FFN (using `rms_norm_eps` and `post_norm_eps`), decoupled `head_dim`, GQA, scaleless QK-norm with `qk_scale_factor`, per-layer RoPE/NoPE (`layer_rope_theta`), per-layer sliding-window or full causal attention (`layer_types`), sigmoid output gating (`gate_proj`), SwiGLU MLP, final standard RMSNorm, LM head (tied or untied), `output_multiplier`, and `final_logit_softcapping`.
+
+#### Scenario: Text prefill and autoregressive decode numerical parity
+- **WHEN** a synthetic Muse-Glimmer model processes a prompt longer than `sliding_window` and runs multi-step autoregressive decoding
+- **THEN** the logits at prefill and every decode step match official HuggingFace `transformers.MuseGlimmerForConditionalGeneration` within `max_abs_err < 1e-4` and produce identical argmax tokens.
+
+### Requirement: Multimodal Vision Tower and Image/Video Pipeline
+The engine MUST implement the full Muse-Glimmer perception pipeline: `smart_resize`, bilinear RGB resize/normalization (`(v / 255 - 0.5) / 0.5`), temporal frame replication/padding, 3D patchification, linear patch embedding, bilinear positional embedding interpolation (`align_corners=False`, zero padding), `ln_pre`, window reordering, 2D axial vision RoPE (`(w+1, h+1)`), alternating window/full bidirectional attention layers with exact GELU MLPs, reverse window reordering, `ln_post`, `merge_size x merge_size` pixel shuffle, 2-layer GELU vision adapter, vision projection, and weightless `perception_emb_norm`.
+
+#### Scenario: Image and video multimodal parity
+- **WHEN** synthetic image patches, video patches (`grid_t >= 2`), and raw RGB image/video frames are encoded and spliced into text embeddings
+- **THEN** both the projected vision features and the resulting multimodal decoder logits match official HuggingFace `transformers` within `max_abs_err < 1e-4`.
+
+### Requirement: High-Performance CPU and CUDA Compute Backends
+The engine MUST abstract compute kernels behind a backend interface providing:
+1. A CPU backend with runtime SIMD dispatch (`AVX2+FMA`, `AVX-512`, `NEON`, scalar fallback), a persistent thread pool, cache-friendly GEMM/GEMV, precomputed RoPE tables, and bounded KV caching for sliding-window layers.
+2. A CUDA backend behind `--features cuda` with custom `.cu` kernels and C FFI bindings ready to compile with `nvcc` on GPU machines.
+
+#### Scenario: CPU SIMD dispatch and CUDA feature gating
+- **WHEN** built with default features on a CPU-only machine
+- **THEN** it compiles cleanly with zero GPU toolchain dependencies and automatically dispatches to the fastest available CPU SIMD instruction set; when built with `--features cuda`, it compiles the CUDA kernels via `nvcc` and exposes `--device cuda`.
+
+### Requirement: CLI, Interactive REPL, and OpenAI-Compatible HTTP Server
+The binary MUST provide:
+- `run`: one-line CLI inference supporting text prompts, optional `--image` (PPM/BMP/PNG/raw RGB), sampling parameters, and streaming stdout output.
+- `repl`: interactive multi-turn chat REPL with KV cache reuse and `/reset`, `/image`, `/help`, `/quit` commands.
+- `serve`: HTTP/1.1 server exposing `GET /health`, `GET /v1/models`, `POST /v1/completions`, and `POST /v1/chat/completions` (both non-streaming JSON and streaming SSE, including base64/path `image_url` multimodal content parts).
+- `verify`: machine-readable binary/JSON tensor verification subcommand for automated cross-verification against HuggingFace Transformers.
+
+#### Scenario: OpenAI chat completions endpoint
+- **WHEN** a client sends `POST /v1/chat/completions` with `messages` and optional `stream: true`
+- **THEN** the server returns a valid OpenAI-formatted JSON response or `text/event-stream` SSE chunks ending with `data: [DONE]`.
