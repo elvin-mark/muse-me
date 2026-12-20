@@ -300,18 +300,18 @@ fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
     (enc, dec)
 }
 
-/// Format a chat conversation using Muse-Glimmer's header chat template.
+/// Format a chat conversation using Muse-Glimmer-1.5's native `<|start|>...<|message|>` template.
 pub fn format_chat_template(messages: &[(String, String)], add_generation_prompt: bool) -> String {
     let mut out = String::from("<|begin_of_text|>");
     for (role, content) in messages {
-        out.push_str("<|header_start|>");
+        out.push_str("<|start|>");
         out.push_str(role);
-        out.push_str("<|header_end|>\n\n");
+        out.push_str("<|message|>");
         out.push_str(content);
         out.push_str("<|eot|>");
     }
     if add_generation_prompt {
-        out.push_str("<|header_start|>assistant<|header_end|>\n\n");
+        out.push_str("<|start|>assistant to=user<|message|>");
     }
     out
 }

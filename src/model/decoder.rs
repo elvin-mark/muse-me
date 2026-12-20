@@ -23,6 +23,9 @@ pub struct DecoderLayerNorms {
     pub post_attention_layernorm: Vec<f32>,
     pub pre_feedforward_layernorm: Vec<f32>,
     pub post_feedforward_layernorm: Vec<f32>,
+    /// Optional explicit per-head Q/K norm weights (present in llama.cpp GGUFs).
+    pub q_norm: Option<Vec<f32>>,
+    pub k_norm: Option<Vec<f32>>,
 }
 
 /// Precomputed `cos`/`sin` NeoX RoPE table for a given `theta`.
@@ -196,11 +199,17 @@ impl TextDecoder {
                 &format!("layers.{l}.post_feedforward_layernorm.weight"),
             )?
             .to_f32_vec();
+            let q_norm = try_text_tensor(store, &format!("layers.{l}.self_attn.q_norm.weight"))
+                .map(|t| t.to_f32_vec());
+            let k_norm = try_text_tensor(store, &format!("layers.{l}.self_attn.k_norm.weight"))
+                .map(|t| t.to_f32_vec());
             layer_norms.push(DecoderLayerNorms {
                 input_layernorm,
                 post_attention_layernorm,
                 pre_feedforward_layernorm,
                 post_feedforward_layernorm,
+                q_norm,
+                k_norm,
             });
         }
         let final_norm = get_text_tensor(store, "norm.weight")?.to_f32_vec();
@@ -306,14 +315,15 @@ impl TextDecoder {
         for l in 0..cfg.num_hidden_layers {
             let norms = &self.layer_norms[l];
 
-            // 1. Pre-attention centered RMSNorm (1 + weight)
-            scalar::rmsnorm_1p(
+            // 1. Pre-attention RMSNorm (centered `1 + w` for HF, standard `w` for pre-centered GGUF)
+            apply_layer_rmsnorm(
                 &mut scratch.norm_x,
                 &scratch.x,
                 &norms.input_layernorm,
                 seq_len,
                 h,
                 cfg.rms_norm_eps,
+                cfg.norms_precentered,
             );
 
             // 2. Q, K, V, Gate projections
@@ -359,20 +369,41 @@ impl TextDecoder {
                 h,
             )?;
 
-            // 3. Scaleless QK-Norm + qk_scale_factor on Q
-            scalar::rmsnorm_noscale_inplace(
-                &mut scratch.q,
-                seq_len * cfg.num_attention_heads,
-                cfg.head_dim,
-                cfg.rms_norm_eps,
-            );
-            scalar::vec_scale_inplace(&mut scratch.q, cfg.qk_scale_factor);
-            scalar::rmsnorm_noscale_inplace(
-                &mut scratch.k,
-                seq_len * cfg.num_key_value_heads,
-                cfg.head_dim,
-                cfg.rms_norm_eps,
-            );
+            // 3. QK-Norm: use explicit GGUF q_norm/k_norm weights when present,
+            // otherwise scaleless RMSNorm + qk_scale_factor on Q.
+            if let Some(ref wqn) = norms.q_norm {
+                rmsnorm_inplace(
+                    &mut scratch.q,
+                    wqn,
+                    seq_len * cfg.num_attention_heads,
+                    cfg.head_dim,
+                    cfg.rms_norm_eps,
+                );
+            } else {
+                scalar::rmsnorm_noscale_inplace(
+                    &mut scratch.q,
+                    seq_len * cfg.num_attention_heads,
+                    cfg.head_dim,
+                    cfg.rms_norm_eps,
+                );
+                scalar::vec_scale_inplace(&mut scratch.q, cfg.qk_scale_factor);
+            }
+            if let Some(ref wkn) = norms.k_norm {
+                rmsnorm_inplace(
+                    &mut scratch.k,
+                    wkn,
+                    seq_len * cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    cfg.rms_norm_eps,
+                );
+            } else {
+                scalar::rmsnorm_noscale_inplace(
+                    &mut scratch.k,
+                    seq_len * cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    cfg.rms_norm_eps,
+                );
+            }
 
             // 4. Optional NeoX RoPE (skipped on NoPE layers where rope_theta == 0)
             let theta = cfg.layer_rope_theta[l];
@@ -460,25 +491,27 @@ impl TextDecoder {
                 q_dim,
             )?;
 
-            // 9. Post-attention centered RMSNorm (post_norm_eps) + residual
-            scalar::rmsnorm_1p(
+            // 9. Post-attention RMSNorm (post_norm_eps) + residual
+            apply_layer_rmsnorm(
                 &mut scratch.norm_x,
                 &scratch.proj_out,
                 &norms.post_attention_layernorm,
                 seq_len,
                 h,
                 cfg.post_norm_eps,
+                cfg.norms_precentered,
             );
             scalar::vec_add_inplace(&mut scratch.x, &scratch.norm_x);
 
-            // 10. Pre-FFN centered RMSNorm (rms_norm_eps)
-            scalar::rmsnorm_1p(
+            // 10. Pre-FFN RMSNorm (rms_norm_eps)
+            apply_layer_rmsnorm(
                 &mut scratch.norm_x,
                 &scratch.x,
                 &norms.pre_feedforward_layernorm,
                 seq_len,
                 h,
                 cfg.rms_norm_eps,
+                cfg.norms_precentered,
             );
 
             // 11. SwiGLU MLP
@@ -514,14 +547,15 @@ impl TextDecoder {
                 inter,
             )?;
 
-            // 12. Post-FFN centered RMSNorm (post_norm_eps) + residual
-            scalar::rmsnorm_1p(
+            // 12. Post-FFN RMSNorm (post_norm_eps) + residual
+            apply_layer_rmsnorm(
                 &mut scratch.norm_x,
                 &scratch.mlp_down,
                 &norms.post_feedforward_layernorm,
                 seq_len,
                 h,
                 cfg.post_norm_eps,
+                cfg.norms_precentered,
             );
             scalar::vec_add_inplace(&mut scratch.x, &scratch.norm_x);
         }
@@ -565,11 +599,41 @@ impl TextDecoder {
     }
 }
 
-pub fn get_text_tensor<'a>(store: &'a SafetensorsStore, suffix: &str) -> Result<TensorView<'a>> {
+fn apply_layer_rmsnorm(
+    out: &mut [f32],
+    x: &[f32],
+    weight: &[f32],
+    rows: usize,
+    dim: usize,
+    eps: f32,
+    precentered: bool,
+) {
+    if precentered {
+        scalar::rmsnorm(out, x, weight, rows, dim, eps);
+    } else {
+        scalar::rmsnorm_1p(out, x, weight, rows, dim, eps);
+    }
+}
+
+fn rmsnorm_inplace(x: &mut [f32], weight: &[f32], rows: usize, dim: usize, eps: f32) {
+    for r in 0..rows {
+        let row = &mut x[r * dim..(r + 1) * dim];
+        let sum_sq: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        let inv_rms = 1.0f32 / ((sum_sq / dim as f64) as f32 + eps).sqrt();
+        for i in 0..dim {
+            row[i] = row[i] * inv_rms * weight[i];
+        }
+    }
+}
+
+pub fn try_text_tensor<'a>(store: &'a SafetensorsStore, suffix: &str) -> Option<TensorView<'a>> {
     let c1 = format!("model.language_model.{suffix}");
     let c2 = format!("language_model.{suffix}");
     let c3 = format!("model.{suffix}");
-    store
-        .get_any(&[c1.as_str(), c2.as_str(), c3.as_str(), suffix])
+    store.get_any(&[c1.as_str(), c2.as_str(), c3.as_str(), suffix])
+}
+
+pub fn get_text_tensor<'a>(store: &'a SafetensorsStore, suffix: &str) -> Result<TensorView<'a>> {
+    try_text_tensor(store, suffix)
         .ok_or_else(|| Error::Model(format!("missing text weight tensor '{suffix}'")))
 }

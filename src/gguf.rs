@@ -259,6 +259,10 @@ pub fn parse_gguf(bytes: &[u8]) -> Result<ParsedGguf> {
         for _ in 0..n_dims {
             dims.push(cur.read_u64()? as usize);
         }
+        // Strip trailing singleton dims (e.g. llama.cpp writes [6656, 202048, 1, 1])
+        while dims.len() > 1 && *dims.last().unwrap() == 1 {
+            dims.pop();
+        }
         // GGML stores [ne0, ne1, ...] (innermost first); reverse to row-major [rows, cols]
         dims.reverse();
         let ggml_type = cur.read_u32()?;
@@ -332,6 +336,8 @@ pub fn map_gguf_tensor_name(name: &str) -> Option<String> {
                 "attn_q.weight" => "self_attn.q_proj.weight",
                 "attn_k.weight" => "self_attn.k_proj.weight",
                 "attn_v.weight" => "self_attn.v_proj.weight",
+                "attn_q_norm.weight" => "self_attn.q_norm.weight",
+                "attn_k_norm.weight" => "self_attn.k_norm.weight",
                 "attn_gate.weight" => "self_attn.gate_proj.weight",
                 "attn_output.weight" => "self_attn.o_proj.weight",
                 "post_attention_norm.weight" => "post_attention_layernorm.weight",
@@ -410,7 +416,9 @@ pub fn config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<MuseGlimmer
     let post_norm_eps = get_f("post_norm_eps").unwrap_or(1e-8);
     let sliding_window = get_u("attention.sliding_window").unwrap_or(2048);
     let qk_scale_factor = get_f("qk_scale_factor").unwrap_or(3.87);
-    let output_multiplier = get_f("output_multiplier").unwrap_or(0.196_116_14);
+    let output_multiplier = get_f("logit_scale")
+        .or_else(|| get_f("output_multiplier"))
+        .unwrap_or(0.196_116_14);
     let final_logit_softcapping = get_f("final_logit_softcapping").unwrap_or(20.0);
     let default_rope_theta = get_f("rope.freq_base").unwrap_or(500_000.0);
 
@@ -427,28 +435,41 @@ pub fn config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<MuseGlimmer
         .and_then(GgufValue::as_u64)
         .unwrap_or(200_018) as u32;
 
-    let layer_types: Vec<TextLayerType> =
-        if let Some(arr) = meta.get("muse.layer_types").and_then(GgufValue::as_array) {
-            arr.iter()
-                .map(|v| {
-                    if v.as_str() == Some("full_attention") || v.as_u64() == Some(1) {
-                        TextLayerType::FullAttention
-                    } else {
-                        TextLayerType::SlidingAttention
-                    }
-                })
-                .collect()
-        } else {
-            (0..num_hidden_layers)
-                .map(|l| {
-                    if (num_hidden_layers - 1 - l).is_multiple_of(4) {
-                        TextLayerType::FullAttention
-                    } else {
-                        TextLayerType::SlidingAttention
-                    }
-                })
-                .collect()
-        };
+    let layer_types: Vec<TextLayerType> = if let Some(arr) = meta
+        .get(&format!("{arch}.attention.sliding_window_pattern"))
+        .and_then(GgufValue::as_array)
+    {
+        // llama.cpp sliding_window_pattern: 1 = sliding_attention, 0 = full_attention
+        arr.iter()
+            .map(|v| {
+                if v.as_u64() == Some(0) || v.as_bool() == Some(false) {
+                    TextLayerType::FullAttention
+                } else {
+                    TextLayerType::SlidingAttention
+                }
+            })
+            .collect()
+    } else if let Some(arr) = meta.get("muse.layer_types").and_then(GgufValue::as_array) {
+        arr.iter()
+            .map(|v| {
+                if v.as_str() == Some("full_attention") || v.as_u64() == Some(1) {
+                    TextLayerType::FullAttention
+                } else {
+                    TextLayerType::SlidingAttention
+                }
+            })
+            .collect()
+    } else {
+        (0..num_hidden_layers)
+            .map(|l| {
+                if (num_hidden_layers - 1 - l).is_multiple_of(4) {
+                    TextLayerType::FullAttention
+                } else {
+                    TextLayerType::SlidingAttention
+                }
+            })
+            .collect()
+    };
 
     let layer_rope_theta: Vec<f32> = if let Some(arr) = meta
         .get("muse.layer_rope_theta")
@@ -464,6 +485,9 @@ pub fn config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<MuseGlimmer
             })
             .collect()
     };
+
+    // llama.cpp's `convert_hf_to_gguf.py` for `muse-glimmer` bakes `+1.0` into centered RMSNorm weights.
+    let norms_precentered = arch == "muse-glimmer";
 
     let text = TextConfig {
         vocab_size,
@@ -487,6 +511,7 @@ pub fn config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<MuseGlimmer
         default_rope_theta,
         layer_types,
         layer_rope_theta,
+        norms_precentered,
     };
 
     let has_vision = meta.contains_key("clip.vision.embedding_length")

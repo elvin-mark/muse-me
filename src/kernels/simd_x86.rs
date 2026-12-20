@@ -409,6 +409,92 @@ pub unsafe fn dot_ggml_q4_0_avx2(x: &[f32], w_bytes: &[u8]) -> f32 {
     hsum256_ps(total)
 }
 
+/// AVX2+FMA dot product between `f32` activation slice and GGML `Q4_K` super-blocks (144B / 256 elems).
+///
+/// # Safety
+/// Caller must verify `avx2` and `fma` CPU features are available, `x.len() % 256 == 0`,
+/// and `w_bytes.len() >= (x.len() / 256) * 144`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub unsafe fn dot_ggml_q4_k_avx2(x: &[f32], w_bytes: &[u8]) -> f32 {
+    let n_blocks = x.len() / 256;
+    let xp = x.as_ptr();
+    let wp = w_bytes.as_ptr();
+    let mask_lo = _mm_set1_epi8(0x0F);
+    let mut total = _mm256_setzero_ps();
+
+    for b in 0..n_blocks {
+        let blk = wp.add(b * 144);
+        let d = crate::tensor::f16_to_f32(u16::from_le_bytes([*blk, *blk.add(1)]));
+        let dmin = crate::tensor::f16_to_f32(u16::from_le_bytes([*blk.add(2), *blk.add(3)]));
+        let scales = std::slice::from_raw_parts(blk.add(4), 12);
+        let qs = blk.add(16);
+        let xblk = xp.add(b * 256);
+
+        for c in 0..4 {
+            let (sc0, m0) = crate::tensor::ggml_k4_scale_min(2 * c, scales);
+            let (sc1, m1) = crate::tensor::ggml_k4_scale_min(2 * c + 1, scales);
+            let vd1 = _mm256_set1_ps(d * sc0 as f32);
+            let vmin1 = _mm256_set1_ps(dmin * m0 as f32);
+            let vd2 = _mm256_set1_ps(d * sc1 as f32);
+            let vmin2 = _mm256_set1_ps(dmin * m1 as f32);
+
+            let qptr = qs.add(c * 32);
+            let q_lo_16 = _mm_loadu_si128(qptr as *const __m128i);
+            let q_hi_16 = _mm_loadu_si128(qptr.add(16) as *const __m128i);
+
+            let lo0 = _mm_and_si128(q_lo_16, mask_lo);
+            let lo1 = _mm_and_si128(q_hi_16, mask_lo);
+            let hi0 = _mm_and_si128(_mm_srli_epi16(q_lo_16, 4), mask_lo);
+            let hi1 = _mm_and_si128(_mm_srli_epi16(q_hi_16, 4), mask_lo);
+
+            let xc = xblk.add(c * 64);
+            // First 32 elements (low nibbles)
+            let x0 = _mm256_loadu_ps(xc);
+            let x1 = _mm256_loadu_ps(xc.add(8));
+            let x2 = _mm256_loadu_ps(xc.add(16));
+            let x3 = _mm256_loadu_ps(xc.add(24));
+            let mut acc0 = _mm256_mul_ps(x0, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo0)));
+            acc0 = _mm256_fmadd_ps(
+                x1,
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo0, 8))),
+                acc0,
+            );
+            acc0 = _mm256_fmadd_ps(x2, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo1)), acc0);
+            acc0 = _mm256_fmadd_ps(
+                x3,
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo1, 8))),
+                acc0,
+            );
+            let xsum0 = _mm256_add_ps(_mm256_add_ps(x0, x1), _mm256_add_ps(x2, x3));
+            total = _mm256_fmadd_ps(vd1, acc0, total);
+            total = _mm256_fnmadd_ps(vmin1, xsum0, total);
+
+            // Second 32 elements (high nibbles)
+            let x4 = _mm256_loadu_ps(xc.add(32));
+            let x5 = _mm256_loadu_ps(xc.add(40));
+            let x6 = _mm256_loadu_ps(xc.add(48));
+            let x7 = _mm256_loadu_ps(xc.add(56));
+            let mut acc1 = _mm256_mul_ps(x4, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi0)));
+            acc1 = _mm256_fmadd_ps(
+                x5,
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi0, 8))),
+                acc1,
+            );
+            acc1 = _mm256_fmadd_ps(x6, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi1)), acc1);
+            acc1 = _mm256_fmadd_ps(
+                x7,
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi1, 8))),
+                acc1,
+            );
+            let xsum1 = _mm256_add_ps(_mm256_add_ps(x4, x5), _mm256_add_ps(x6, x7));
+            total = _mm256_fmadd_ps(vd2, acc1, total);
+            total = _mm256_fnmadd_ps(vmin2, xsum1, total);
+        }
+    }
+    hsum256_ps(total)
+}
+
 /// Dispatch helper for x86_64 dot product against raw weight bytes.
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -454,6 +540,10 @@ pub fn dot_bytes_x86(
             DType::GgmlQ4_0 if x.len().is_multiple_of(32) => {
                 // SAFETY: `has_avx2` verified AVX2+FMA and `x.len() % 32 == 0`.
                 return unsafe { dot_ggml_q4_0_avx2(x, w_bytes) };
+            }
+            DType::GgmlQ4K if x.len().is_multiple_of(256) => {
+                // SAFETY: `has_avx2` verified AVX2+FMA and `x.len() % 256 == 0`.
+                return unsafe { dot_ggml_q4_k_avx2(x, w_bytes) };
             }
             _ => {}
         }
