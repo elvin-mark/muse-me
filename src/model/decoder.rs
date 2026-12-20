@@ -64,34 +64,49 @@ impl RopeCache {
     }
 
     #[inline]
-    fn apply(&self, vec: &mut [f32], num_heads: usize, pos: usize) {
+    fn apply(&self, vec: &mut [f32], num_heads: usize, pos: usize, interleaved: bool) {
         let half = self.head_dim / 2;
         if pos < self.max_pos {
             let crow = &self.cos[pos * half..(pos + 1) * half];
             let srow = &self.sin[pos * half..(pos + 1) * half];
-            for h in 0..num_heads {
-                let vh = &mut vec[h * self.head_dim..(h + 1) * self.head_dim];
-                for j in 0..half {
-                    let x0 = vh[j];
-                    let x1 = vh[j + half];
-                    let c = crow[j];
-                    let s = srow[j];
-                    vh[j] = x0 * c - x1 * s;
-                    vh[j + half] = x1 * c + x0 * s;
+            if interleaved {
+                for h in 0..num_heads {
+                    let vh = &mut vec[h * self.head_dim..(h + 1) * self.head_dim];
+                    for j in 0..half {
+                        let x0 = vh[2 * j];
+                        let x1 = vh[2 * j + 1];
+                        let c = crow[j];
+                        let s = srow[j];
+                        vh[2 * j] = x0 * c - x1 * s;
+                        vh[2 * j + 1] = x1 * c + x0 * s;
+                    }
+                }
+            } else {
+                for h in 0..num_heads {
+                    let vh = &mut vec[h * self.head_dim..(h + 1) * self.head_dim];
+                    for j in 0..half {
+                        let x0 = vh[j];
+                        let x1 = vh[j + half];
+                        let c = crow[j];
+                        let s = srow[j];
+                        vh[j] = x0 * c - x1 * s;
+                        vh[j + half] = x1 * c + x0 * s;
+                    }
                 }
             }
         } else {
-            apply_rope_neox_dynamic(vec, num_heads, self.head_dim, pos, self.theta);
+            apply_rope_dynamic(vec, num_heads, self.head_dim, pos, self.theta, interleaved);
         }
     }
 }
 
-fn apply_rope_neox_dynamic(
+fn apply_rope_dynamic(
     vec: &mut [f32],
     num_heads: usize,
     head_dim: usize,
     pos: usize,
     theta: f32,
+    interleaved: bool,
 ) {
     let half = head_dim / 2;
     let p = pos as f64;
@@ -102,10 +117,17 @@ fn apply_rope_neox_dynamic(
             let angle = p * inv_freq;
             let c = angle.cos() as f32;
             let s = angle.sin() as f32;
-            let x0 = vh[j];
-            let x1 = vh[j + half];
-            vh[j] = x0 * c - x1 * s;
-            vh[j + half] = x1 * c + x0 * s;
+            if interleaved {
+                let x0 = vh[2 * j];
+                let x1 = vh[2 * j + 1];
+                vh[2 * j] = x0 * c - x1 * s;
+                vh[2 * j + 1] = x1 * c + x0 * s;
+            } else {
+                let x0 = vh[j];
+                let x1 = vh[j + half];
+                vh[j] = x0 * c - x1 * s;
+                vh[j + half] = x1 * c + x0 * s;
+            }
         }
     }
 }
@@ -405,7 +427,7 @@ impl TextDecoder {
                 );
             }
 
-            // 4. Optional NeoX RoPE (skipped on NoPE layers where rope_theta == 0)
+            // 4. Optional RoPE (NeoX for HF, interleaved for llama.cpp GGUF; skipped on NoPE layers)
             let theta = cfg.layer_rope_theta[l];
             if theta > 0.0 {
                 let cache = self
@@ -417,22 +439,24 @@ impl TextDecoder {
                     let qt = &mut scratch.q[t * q_dim..(t + 1) * q_dim];
                     let kt = &mut scratch.k[t * kv_dim..(t + 1) * kv_dim];
                     if let Some(rc) = cache {
-                        rc.apply(qt, cfg.num_attention_heads, pos);
-                        rc.apply(kt, cfg.num_key_value_heads, pos);
+                        rc.apply(qt, cfg.num_attention_heads, pos, cfg.rope_interleaved);
+                        rc.apply(kt, cfg.num_key_value_heads, pos, cfg.rope_interleaved);
                     } else {
-                        apply_rope_neox_dynamic(
+                        apply_rope_dynamic(
                             qt,
                             cfg.num_attention_heads,
                             cfg.head_dim,
                             pos,
                             theta,
+                            cfg.rope_interleaved,
                         );
-                        apply_rope_neox_dynamic(
+                        apply_rope_dynamic(
                             kt,
                             cfg.num_key_value_heads,
                             cfg.head_dim,
                             pos,
                             theta,
+                            cfg.rope_interleaved,
                         );
                     }
                 }

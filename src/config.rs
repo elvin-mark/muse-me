@@ -46,6 +46,8 @@ pub struct TextConfig {
     pub layer_rope_theta: Vec<f32>,
     /// True when loading llama.cpp GGUFs where `+1.0` was already baked into layer norm weights.
     pub norms_precentered: bool,
+    /// True when loading llama.cpp GGUFs using interleaved `(2j, 2j+1)` RoPE (`LLAMA_ROPE_TYPE_NORM`).
+    pub rope_interleaved: bool,
 }
 
 /// Vision transformer configuration (`vision_config` in `config.json`).
@@ -285,6 +287,7 @@ fn parse_text_config(v: &JsonValue) -> Result<TextConfig> {
         layer_types,
         layer_rope_theta,
         norms_precentered: false,
+        rope_interleaved: false,
     })
 }
 

@@ -486,8 +486,11 @@ pub fn config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<MuseGlimmer
             .collect()
     };
 
-    // llama.cpp's `convert_hf_to_gguf.py` for `muse-glimmer` bakes `+1.0` into centered RMSNorm weights.
-    let norms_precentered = arch == "muse-glimmer";
+    // llama.cpp's `convert_hf_to_gguf.py` for `muse-glimmer` bakes `+1.0` into centered RMSNorm weights
+    // and permutes Q/K weights to interleaved `(2j, 2j+1)` RoPE (`LLAMA_ROPE_TYPE_NORM`).
+    let is_llamacpp_muse = arch == "muse-glimmer";
+    let norms_precentered = is_llamacpp_muse;
+    let rope_interleaved = is_llamacpp_muse;
 
     let text = TextConfig {
         vocab_size,
@@ -512,6 +515,7 @@ pub fn config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<MuseGlimmer
         layer_types,
         layer_rope_theta,
         norms_precentered,
+        rope_interleaved,
     };
 
     let has_vision = meta.contains_key("clip.vision.embedding_length")
