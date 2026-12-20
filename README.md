@@ -73,10 +73,14 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-## Cross-Verification Against Official Transformers
+## Cross-Verification & Dummy Model Generation
 
 ```bash
+# Automated numerical parity suite against HuggingFace transformers
 python3 scripts/cross_verify.py
+
+# Generate a persistent dummy model (hf, bf16, muse-q8, muse-q4, gguf-q8, gguf-q4, or all)
+python3 scripts/make_dummy_model.py --out ./dummy-muse --format all
 ```
 
 ## Documentation
