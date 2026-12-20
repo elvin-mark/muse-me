@@ -832,3 +832,29 @@ fn get_vision_tensor<'a>(store: &'a SafetensorsStore, suffix: &str) -> Result<Te
     try_vision_tensor(store, suffix)
         .ok_or_else(|| Error::Model(format!("missing vision weight tensor '{suffix}'")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_resize_respects_unit_patch_and_max_tokens() {
+        let (h, w) = smart_resize(1080, 1920, 28, 256);
+        assert_eq!(h % 28, 0);
+        assert_eq!(w % 28, 0);
+        assert!((h / 28) * (w / 28) <= 256);
+        assert!(w > h);
+    }
+
+    #[test]
+    fn resize_rgb_bilinear_normalizes_to_minus_one_to_one() {
+        // 2x2 image: all black (0) -> -1.0, all white (255) -> +1.0
+        let black = vec![0u8; 2 * 2 * 3];
+        let out_b = resize_rgb_bilinear(&black, 2, 2, 2, 2);
+        assert!(out_b.iter().all(|&v| (v + 1.0).abs() < 1e-6));
+
+        let white = vec![255u8; 2 * 2 * 3];
+        let out_w = resize_rgb_bilinear(&white, 2, 2, 2, 2);
+        assert!(out_w.iter().all(|&v| (v - 1.0).abs() < 1e-6));
+    }
+}

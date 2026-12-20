@@ -661,3 +661,45 @@ pub fn get_text_tensor<'a>(store: &'a SafetensorsStore, suffix: &str) -> Result<
     try_text_tensor(store, suffix)
         .ok_or_else(|| Error::Model(format!("missing text weight tensor '{suffix}'")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_and_neox_rope_preserve_dot_product_under_permutation() {
+        let head_dim = 8;
+        let half = head_dim / 2;
+        let rc = RopeCache::new(500_000.0, head_dim, 16);
+
+        let q_neox_orig = [0.2f32, -0.5, 0.8, 0.1, -0.3, 0.7, -0.4, 0.6];
+        let k_neox_orig = [-0.1f32, 0.9, -0.2, 0.4, 0.5, -0.6, 0.3, -0.8];
+
+        // Permute from NeoX [j, j+half] to interleaved [2j, 2j+1]
+        let permute = |v: &[f32; 8]| -> [f32; 8] {
+            let mut out = [0.0f32; 8];
+            for j in 0..half {
+                out[2 * j] = v[j];
+                out[2 * j + 1] = v[j + half];
+            }
+            out
+        };
+
+        let mut q_neox = q_neox_orig;
+        let mut k_neox = k_neox_orig;
+        rc.apply(&mut q_neox, 1, 7, false);
+        rc.apply(&mut k_neox, 1, 3, false);
+
+        let mut q_int = permute(&q_neox_orig);
+        let mut k_int = permute(&k_neox_orig);
+        rc.apply(&mut q_int, 1, 7, true);
+        rc.apply(&mut k_int, 1, 3, true);
+
+        let dot_neox: f32 = q_neox.iter().zip(k_neox.iter()).map(|(a, b)| a * b).sum();
+        let dot_int: f32 = q_int.iter().zip(k_int.iter()).map(|(a, b)| a * b).sum();
+        assert!(
+            (dot_neox - dot_int).abs() < 1e-6,
+            "dot_neox={dot_neox}, dot_int={dot_int}"
+        );
+    }
+}

@@ -141,3 +141,65 @@ impl KvCache {
         self.layers[layer].v_at(pos)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cfg() -> TextConfig {
+        TextConfig {
+            vocab_size: 32,
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 4,
+            max_position_embeddings: 64,
+            rms_norm_eps: 1e-5,
+            post_norm_eps: 1e-8,
+            sliding_window: 3,
+            qk_scale_factor: 1.0,
+            output_multiplier: 1.0,
+            final_logit_softcapping: 0.0,
+            tie_word_embeddings: false,
+            bos_token_id: 1,
+            eos_token_id: 2,
+            pad_token_id: 0,
+            default_rope_theta: 10000.0,
+            layer_types: vec![
+                TextLayerType::SlidingAttention,
+                TextLayerType::FullAttention,
+            ],
+            layer_rope_theta: vec![10000.0, 0.0],
+            norms_precentered: false,
+            rope_interleaved: false,
+        }
+    }
+
+    #[test]
+    fn sliding_window_ring_buffer_and_full_cache_growth() {
+        let cfg = test_cfg();
+        let mut kv = KvCache::new(&cfg, 2);
+
+        for pos in 0..6 {
+            let k = [pos as f32; 4];
+            let v = [(pos * 10) as f32; 4];
+            kv.store(0, pos, &k, &v);
+            kv.store(1, pos, &k, &v);
+        }
+
+        // Layer 0 (sliding_window=3): at q_pos=5, k_start=3 -> positions 3, 4, 5 intact
+        assert_eq!(kv.k_start(0, 5), 3);
+        assert_eq!(kv.k_at(0, 3), &[3.0; 4]);
+        assert_eq!(kv.k_at(0, 4), &[4.0; 4]);
+        assert_eq!(kv.k_at(0, 5), &[5.0; 4]);
+
+        // Layer 1 (full_attention): all positions 0..=5 intact despite initial cap=2
+        assert_eq!(kv.k_start(1, 5), 0);
+        for pos in 0..6 {
+            assert_eq!(kv.k_at(1, pos), &[pos as f32; 4]);
+            assert_eq!(kv.v_at(1, pos), &[(pos * 10) as f32; 4]);
+        }
+    }
+}

@@ -13,6 +13,7 @@ Tests both F32 and BF16 weights across:
   6. CLI (`muse-me run`) and OpenAI HTTP server (`/health`, `/v1/models`, `/v1/chat/completions`)
 """
 
+import argparse
 import json
 import struct
 import subprocess
@@ -164,8 +165,11 @@ def check_close(name: str, a: np.ndarray, b: np.ndarray, atol: float, min_cos: f
     assert cos_sim >= min_cos, f"{name} FAILED: cos_sim={cos_sim} < {min_cos}"
 
 
+DEVICE = "cpu"
+
+
 def run_verify(args: list[str]):
-    res = subprocess.run([str(BIN), "verify", *args], capture_output=True, text=True)
+    res = subprocess.run([str(BIN), "verify", "--device", DEVICE, *args], capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"muse-me verify failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
 
@@ -994,16 +998,257 @@ def run_parity_suite(dtype: torch.dtype, atol: float):
                 srv.wait(timeout=5)
 
 
+def permute_neox_to_interleaved(w: np.ndarray, num_heads: int, head_dim: int) -> np.ndarray:
+    """Permute Q/K projection rows from HF NeoX [h, 2, half] to llama.cpp interleaved [h, half, 2]."""
+    in_dim = w.shape[1]
+    return (
+        w.reshape(num_heads, 2, head_dim // 2, in_dim)
+        .transpose(0, 2, 1, 3)
+        .reshape(num_heads * head_dim, in_dim)
+        .copy()
+    )
+
+
+def export_llamacpp_muse_glimmer_gguf(
+    cfg: MuseGlimmerConfig,
+    hf_model: MuseGlimmerForConditionalGeneration,
+    out_path: Path,
+    quant_mode: str = "q8_0",
+) -> dict[str, torch.Tensor]:
+    """Export a GGUF v3 matching exact llama.cpp `muse-glimmer` conversion conventions:
+    - general.architecture = "muse-glimmer"
+    - pre-centered (+1.0) layer norms
+    - explicit attn_q_norm (= qk_scale_factor) & attn_k_norm (= 1.0)
+    - interleaved (2j, 2j+1) Q/K weight row permutation
+    - 4D singleton dims (cols, rows, 1, 1)
+    - sliding_window_pattern (1 = sliding, 0 = full) and logit_scale
+    """
+    tcfg = cfg.text_config
+    alignment = 32
+
+    def pack_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    def pack_kv_str(k: str, v: str) -> bytes:
+        return pack_str(k) + struct.pack("<I", 8) + pack_str(v)
+
+    def pack_kv_u32(k: str, v: int) -> bytes:
+        return pack_str(k) + struct.pack("<II", 4, v)
+
+    def pack_kv_f32(k: str, v: float) -> bytes:
+        return pack_str(k) + struct.pack("<If", 6, v)
+
+    def pack_kv_u32_arr(k: str, vals: list[int]) -> bytes:
+        return pack_str(k) + struct.pack("<IIQ", 9, 4, len(vals)) + struct.pack(f"<{len(vals)}I", *vals)
+
+    def pack_kv_str_arr(k: str, vals: list[str]) -> bytes:
+        buf = pack_str(k) + struct.pack("<IIQ", 9, 8, len(vals))
+        for s in vals:
+            buf += pack_str(s)
+        return buf
+
+    vocab_list = [f"tok{i}" for i in range(tcfg.vocab_size)]
+    vocab_list[0], vocab_list[1], vocab_list[2] = "<|pad|>", "<|begin_of_text|>", "<|end_of_text|>"
+
+    swa_pattern = [1 if lt == "sliding_attention" else 0 for lt in tcfg.layer_types]
+    kvs = [
+        pack_kv_str("general.architecture", "muse-glimmer"),
+        pack_kv_u32("general.alignment", alignment),
+        pack_kv_u32("muse-glimmer.vocab_size", tcfg.vocab_size),
+        pack_kv_u32("muse-glimmer.embedding_length", tcfg.hidden_size),
+        pack_kv_u32("muse-glimmer.feed_forward_length", tcfg.intermediate_size),
+        pack_kv_u32("muse-glimmer.block_count", tcfg.num_hidden_layers),
+        pack_kv_u32("muse-glimmer.attention.head_count", tcfg.num_attention_heads),
+        pack_kv_u32("muse-glimmer.attention.head_count_kv", tcfg.num_key_value_heads),
+        pack_kv_u32("muse-glimmer.attention.key_length", tcfg.head_dim),
+        pack_kv_u32("muse-glimmer.context_length", tcfg.max_position_embeddings),
+        pack_kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", tcfg.rms_norm_eps),
+        pack_kv_u32("muse-glimmer.attention.sliding_window", tcfg.sliding_window),
+        pack_kv_u32_arr("muse-glimmer.attention.sliding_window_pattern", swa_pattern),
+        pack_kv_f32("muse-glimmer.logit_scale", tcfg.output_multiplier),
+        pack_kv_f32("muse-glimmer.final_logit_softcapping", tcfg.final_logit_softcapping),
+        pack_kv_f32("muse-glimmer.rope.freq_base", tcfg.rope_parameters["rope_theta"]),
+        pack_kv_u32("tokenizer.ggml.bos_token_id", tcfg.bos_token_id),
+        pack_kv_u32("tokenizer.ggml.eos_token_id", tcfg.eos_token_id),
+        pack_kv_u32("tokenizer.ggml.padding_token_id", tcfg.pad_token_id),
+        pack_kv_str_arr("tokenizer.ggml.tokens", vocab_list),
+    ]
+
+    tensor_entries = []
+    payloads = []
+    deq_sd = {}
+    cur_off = 0
+
+    def add_tensor(gname: str, arr: np.ndarray, ggml_type: int, raw_b: bytes):
+        nonlocal cur_off
+        pad = (alignment - (cur_off % alignment)) % alignment
+        if pad:
+            payloads.append(b"\x00" * pad)
+            cur_off += pad
+        # Emit 4D singleton dims like llama.cpp: (ne0, ne1, 1, 1)
+        dims = list(reversed(arr.shape))
+        while len(dims) < 4:
+            dims.append(1)
+        tensor_entries.append((gname, dims, ggml_type, cur_off))
+        payloads.append(raw_b)
+        cur_off += len(raw_b)
+
+    for hf_name, param in hf_model.state_dict().items():
+        arr = np.ascontiguousarray(param.detach().cpu().float().numpy())
+        if not (hf_name.startswith("model.language_model.") or hf_name == "lm_head.weight"):
+            deq_sd[hf_name] = torch.from_numpy(arr)
+            continue
+
+        gguf_name = hf_name_to_gguf(hf_name)
+        is_centered_norm = any(
+            s in hf_name
+            for s in (
+                "input_layernorm.weight",
+                "post_attention_layernorm.weight",
+                "pre_feedforward_layernorm.weight",
+                "post_feedforward_layernorm.weight",
+            )
+        )
+        export_arr = arr + 1.0 if is_centered_norm else arr
+
+        is_q = hf_name.endswith("self_attn.q_proj.weight")
+        is_k = hf_name.endswith("self_attn.k_proj.weight")
+        if is_q:
+            export_arr = permute_neox_to_interleaved(export_arr, tcfg.num_attention_heads, tcfg.head_dim)
+        elif is_k:
+            export_arr = permute_neox_to_interleaved(export_arr, tcfg.num_key_value_heads, tcfg.head_dim)
+
+        use_quant = export_arr.ndim == 2 and export_arr.shape[1] % 32 == 0 and export_arr.size >= 1024
+        if use_quant and quant_mode == "q8_0":
+            raw_b, deq_export = quantize_ggml_q8_0(export_arr)
+            ggml_type = 8
+        else:
+            raw_b, deq_export = export_arr.tobytes(), export_arr
+            ggml_type = 0
+
+        add_tensor(gguf_name, export_arr, ggml_type, raw_b)
+
+        # Invert conversion transforms to reconstruct equivalent HF weight for exact reference
+        hf_deq = deq_export
+        if is_centered_norm:
+            hf_deq = hf_deq - 1.0
+        elif is_q:
+            # Inverse of permute_neox_to_interleaved: [h, half, 2] -> [h, 2, half]
+            hf_deq = (
+                hf_deq.reshape(tcfg.num_attention_heads, tcfg.head_dim // 2, 2, hf_deq.shape[1])
+                .transpose(0, 2, 1, 3)
+                .reshape(hf_deq.shape)
+                .copy()
+            )
+        elif is_k:
+            hf_deq = (
+                hf_deq.reshape(tcfg.num_key_value_heads, tcfg.head_dim // 2, 2, hf_deq.shape[1])
+                .transpose(0, 2, 1, 3)
+                .reshape(hf_deq.shape)
+                .copy()
+            )
+        deq_sd[hf_name] = torch.from_numpy(hf_deq)
+
+    # Synthesize explicit attn_q_norm (= qk_scale_factor) and attn_k_norm (= 1.0) per layer
+    for l in range(tcfg.num_hidden_layers):
+        qn = np.full((tcfg.head_dim,), tcfg.qk_scale_factor, dtype=np.float32)
+        kn = np.full((tcfg.head_dim,), 1.0, dtype=np.float32)
+        add_tensor(f"blk.{l}.attn_q_norm.weight", qn, 0, qn.tobytes())
+        add_tensor(f"blk.{l}.attn_k_norm.weight", kn, 0, kn.tobytes())
+
+    buf = bytearray()
+    buf += b"GGUF"
+    buf += struct.pack("<IQQ", 3, len(tensor_entries), len(kvs))
+    for kv in kvs:
+        buf += kv
+    for gname, gdims, gtype, goff in tensor_entries:
+        buf += pack_str(gname)
+        buf += struct.pack("<I", len(gdims))
+        for d in gdims:
+            buf += struct.pack("<Q", d)
+        buf += struct.pack("<IQ", gtype, goff)
+
+    hdr_pad = (alignment - (len(buf) % alignment)) % alignment
+    if hdr_pad:
+        buf += b"\x00" * hdr_pad
+    for p in payloads:
+        buf += p
+
+    out_path.write_bytes(buf)
+    return deq_sd
+
+
+def run_llamacpp_muse_glimmer_gguf_suite():
+    print("\n================ CROSS-VERIFICATION (LLAMA.CPP MUSE-GLIMMER GGUF v3) ================")
+    cfg, hf_fp32 = build_synthetic_model(dtype=torch.float32)
+    _, hf_deq = build_synthetic_model(dtype=torch.float32)
+    tcfg = cfg.text_config
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        gguf_path = tmpdir / "llamacpp_muse_glimmer.gguf"
+        deq_sd = export_llamacpp_muse_glimmer_gguf(cfg, hf_fp32, gguf_path, quant_mode="q8_0")
+        hf_deq.load_state_dict(deq_sd, strict=True)
+        print(f"  [llama.cpp gguf] wrote {gguf_path.name} (pre-centered norms + interleaved RoPE + q_norm/k_norm)")
+
+        prompt_ids = [1, 15, 42, 7, 88, 23, 64]
+        hf_logits_steps = []
+        with torch.no_grad():
+            hf_out = hf_deq(input_ids=torch.tensor([prompt_ids], dtype=torch.long), use_cache=True)
+            l0 = hf_out.logits[0, -1].float().numpy()
+            hf_logits_steps.append(l0)
+            past_kv = hf_out.past_key_values
+            tok = int(np.argmax(l0))
+            for _ in range(4):
+                step_out = hf_deq(
+                    input_ids=torch.tensor([[tok]], dtype=torch.long),
+                    past_key_values=past_kv,
+                    use_cache=True,
+                )
+                lt = step_out.logits[0, -1].float().numpy()
+                hf_logits_steps.append(lt)
+                past_kv = step_out.past_key_values
+                tok = int(np.argmax(lt))
+
+        out_bin = tmpdir / "lcpp_logits.bin"
+        run_verify([
+            "--model", str(gguf_path),
+            "--mode", "text",
+            "--tokens", ",".join(str(x) for x in prompt_ids),
+            "--decode-steps", "4",
+            "--output", str(out_bin),
+        ])
+        rust_logits = np.fromfile(out_bin, dtype=np.float32).reshape(5, tcfg.vocab_size)
+        for s in range(5):
+            label = "llama.cpp gguf prefill" if s == 0 else f"llama.cpp gguf decode step {s - 1}"
+            check_close(label, hf_logits_steps[s], rust_logits[s], atol=1e-4, min_cos=0.999999)
+            assert int(np.argmax(hf_logits_steps[s])) == int(np.argmax(rust_logits[s]))
+
+
 def main():
-    print("Building muse-me (release)...")
-    subprocess.run(["cargo", "build", "--release"], cwd=ROOT, check=True)
+    global DEVICE
+    parser = argparse.ArgumentParser(description="Cross-verify muse-me against official HuggingFace Transformers.")
+    parser.add_argument("--device", default="cpu", help="Target device: cpu or cuda:0 (default: cpu)")
+    parser.add_argument("--skip-build", action="store_true", help="Skip cargo build --release")
+    args = parser.parse_args()
+    DEVICE = args.device
+
+    if not args.skip_build:
+        cmd = ["cargo", "build", "--release"]
+        if DEVICE.startswith("cuda"):
+            cmd.extend(["--features", "cuda"])
+        print(f"Building muse-me ({' '.join(cmd)})...")
+        subprocess.run(cmd, cwd=ROOT, check=True)
+
     run_parity_suite(torch.float32, atol=1e-4)
     run_parity_suite(torch.bfloat16, atol=3e-2)
     run_quantized_parity_suite("q8_0", fp32_min_cos=0.998)
     run_quantized_parity_suite("q4_0", fp32_min_cos=0.90)
     run_gguf_parity_suite("q8_0")
     run_gguf_parity_suite("q4_0")
-    print("\nALL CROSS-VERIFICATION SUITES (F32 + BF16 + Q8_0 + Q4_0 + GGUF Q8_0/Q4_0 + CLI + SERVER) PASSED!")
+    run_llamacpp_muse_glimmer_gguf_suite()
+    print(f"\nALL CROSS-VERIFICATION SUITES ON {DEVICE.upper()} PASSED!")
 
 
 if __name__ == "__main__":

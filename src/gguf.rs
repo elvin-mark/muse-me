@@ -669,3 +669,69 @@ pub fn tokenizer_from_gguf(meta: &HashMap<String, GgufValue>) -> Option<Tokenize
 
     Some(Tokenizer::from_parts(vocab, special, merges))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_llamacpp_text_and_vision_tensor_names() {
+        assert_eq!(
+            map_gguf_tensor_name("token_embd.weight").as_deref(),
+            Some("embed_tokens.weight")
+        );
+        assert_eq!(
+            map_gguf_tensor_name("blk.3.attn_q_norm.weight").as_deref(),
+            Some("layers.3.self_attn.q_norm.weight")
+        );
+        assert_eq!(
+            map_gguf_tensor_name("blk.3.post_ffw_norm.weight").as_deref(),
+            Some("layers.3.post_feedforward_layernorm.weight")
+        );
+        assert_eq!(
+            map_gguf_tensor_name("v.blk.2.ffn_up.weight").as_deref(),
+            Some("model.vision_tower.layers.2.mlp.fc1.weight")
+        );
+        assert_eq!(
+            map_gguf_tensor_name("mm.proj.weight").as_deref(),
+            Some("model.vision_projection.weight")
+        );
+    }
+
+    #[test]
+    fn config_from_gguf_detects_llamacpp_muse_glimmer_conventions() {
+        let mut meta = HashMap::new();
+        meta.insert(
+            "general.architecture".into(),
+            GgufValue::String("muse-glimmer".into()),
+        );
+        meta.insert("muse-glimmer.block_count".into(), GgufValue::U32(4));
+        meta.insert("muse-glimmer.embedding_length".into(), GgufValue::U32(64));
+        meta.insert("muse-glimmer.logit_scale".into(), GgufValue::F32(0.25));
+        meta.insert(
+            "muse-glimmer.attention.sliding_window_pattern".into(),
+            GgufValue::Array(vec![
+                GgufValue::U32(1),
+                GgufValue::U32(1),
+                GgufValue::U32(1),
+                GgufValue::U32(0),
+            ]),
+        );
+
+        let cfg = config_from_gguf(&meta).unwrap();
+        assert!(cfg.text.norms_precentered);
+        assert!(cfg.text.rope_interleaved);
+        assert_eq!(cfg.text.output_multiplier, 0.25);
+        assert_eq!(
+            cfg.text.layer_types,
+            vec![
+                TextLayerType::SlidingAttention,
+                TextLayerType::SlidingAttention,
+                TextLayerType::SlidingAttention,
+                TextLayerType::FullAttention,
+            ]
+        );
+        assert_eq!(cfg.text.layer_rope_theta[3], 0.0);
+        assert!(cfg.text.layer_rope_theta[0] > 0.0);
+    }
+}

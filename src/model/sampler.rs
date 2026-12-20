@@ -144,3 +144,41 @@ pub fn sample_token(logits: &mut [f32], params: &SamplingParams, rng: &mut Rng) 
     }
     candidates.last().map_or(0, |&(t, _)| t as u32)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greedy_sampling_and_repeat_penalty() {
+        let mut logits = [-2.0f32, 1.5, 4.0, 0.5];
+        let mut rng = Rng::new(7);
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        };
+        assert_eq!(sample_token(&mut logits.clone(), &greedy, &mut rng), 2);
+
+        apply_repeat_penalty(&mut logits, &[0, 2], 2.0, 64);
+        assert_eq!(logits[0], -4.0); // negative logit multiplied
+        assert_eq!(logits[2], 2.0); // positive logit divided
+    }
+
+    #[test]
+    fn nucleus_sampling_is_deterministic_for_seed() {
+        let params = SamplingParams {
+            temperature: 0.8,
+            top_p: 0.9,
+            top_k: 3,
+            repeat_penalty: 1.0,
+            repeat_last_n: 16,
+            seed: 12345,
+        };
+        let mut l1 = [0.1f32, 1.2, 2.3, 1.8, -0.5];
+        let mut l2 = l1;
+        let t1 = sample_token(&mut l1, &params, &mut Rng::new(params.seed));
+        let t2 = sample_token(&mut l2, &params, &mut Rng::new(params.seed));
+        assert_eq!(t1, t2);
+        assert!(t1 < 5);
+    }
+}

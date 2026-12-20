@@ -608,5 +608,55 @@ mod tests {
             (s4 - v4).abs() < 1e-5,
             "q4 mismatch: scalar={s4}, avx2={v4}"
         );
+
+        // F32 and BF16 AVX2 vs scalar
+        let sf32 = scalar::dot_f32_scalar(&x, &w);
+        let vf32 = unsafe { dot_f32_avx2(&x, &w) };
+        assert!((sf32 - vf32).abs() < 1e-5);
+
+        let mut bf16_bytes = Vec::with_capacity(w.len() * 2);
+        for &val in &w {
+            bf16_bytes.extend_from_slice(&crate::tensor::f32_to_bf16(val).to_le_bytes());
+        }
+        let sbf = scalar::dot_f32_bytes_scalar(&x, &bf16_bytes, DType::BF16);
+        let vbf = unsafe { dot_bf16_avx2(&x, &bf16_bytes) };
+        assert!((sbf - vbf).abs() < 1e-5);
+
+        // GGML Q8_0 (34B) & GGML Q4_0 (18B) AVX2 vs scalar
+        let mut gq8 = vec![0u8; 34];
+        gq8[0..2].copy_from_slice(&0x3C00u16.to_le_bytes()); // f16 1.0
+        for i in 0..32 {
+            gq8[2 + i] = ((i as i8) - 16) as u8;
+        }
+        let sgq8 = scalar::dot_f32_bytes_scalar(&x[..32], &gq8, DType::GgmlQ8_0);
+        let vgq8 = unsafe { dot_ggml_q8_0_avx2(&x[..32], &gq8) };
+        assert!((sgq8 - vgq8).abs() < 1e-5);
+
+        let mut gq4 = vec![0u8; 18];
+        gq4[0..2].copy_from_slice(&0x3C00u16.to_le_bytes());
+        for i in 0..16 {
+            gq4[2 + i] = ((i as u8) & 0x0F) | (((15 - i as u8) & 0x0F) << 4);
+        }
+        let sgq4 = scalar::dot_f32_bytes_scalar(&x[..32], &gq4, DType::GgmlQ4_0);
+        let vgq4 = unsafe { dot_ggml_q4_0_avx2(&x[..32], &gq4) };
+        assert!((sgq4 - vgq4).abs() < 1e-5);
+
+        // GGML Q4_K (144B / 256 elems) AVX2 vs scalar
+        let x256: Vec<f32> = (0..256).map(|i| ((i as f32) - 128.0) * 0.02).collect();
+        let mut q4k = vec![0u8; 144];
+        q4k[0..2].copy_from_slice(&0x3C00u16.to_le_bytes()); // d = 1.0
+        q4k[2..4].copy_from_slice(&0x3800u16.to_le_bytes()); // dmin = 0.5
+        for (i, b) in q4k[4..16].iter_mut().enumerate() {
+            *b = ((i * 19 + 5) & 0xFF) as u8;
+        }
+        for (i, b) in q4k[16..144].iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xFF) as u8;
+        }
+        let s4k = scalar::dot_f32_bytes_scalar(&x256, &q4k, DType::GgmlQ4K);
+        let v4k = unsafe { dot_ggml_q4_k_avx2(&x256, &q4k) };
+        assert!(
+            (s4k - v4k).abs() < 1e-3,
+            "q4_k mismatch: scalar={s4k}, avx2={v4k}"
+        );
     }
 }

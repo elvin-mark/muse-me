@@ -218,5 +218,15 @@ mod tests {
         assert_eq!(img.height, 1);
         assert_eq!(img.data, vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(base64_decode("SGVsbG8=").unwrap(), b"Hello");
+
+        // P3 ASCII PPM
+        let p3 = b"P3\n# comment\n1 1\n255\n10 20 30\n";
+        let img3 = RgbImage::from_bytes(p3).unwrap();
+        assert_eq!(img3.data, vec![10, 20, 30]);
+
+        // data URL with base64 PPM ("P6\n1 1\n255\n\x07\x08\x09")
+        let data_url = "data:image/ppm;base64,UDYKMSAxCjI1NQoHCAk=";
+        let img_url = RgbImage::from_url_or_path(data_url).unwrap();
+        assert_eq!(img_url.data, vec![7, 8, 9]);
     }
 }

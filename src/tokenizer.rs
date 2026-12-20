@@ -336,5 +336,9 @@ mod tests {
         let ids = tok.encode("<|begin_of_text|>hi");
         assert_eq!(ids, vec![0, 3]);
         assert_eq!(tok.decode(&ids, true), "hi");
+
+        let prompt = format_chat_template(&[("user".into(), "hello".into())], true);
+        assert!(prompt.starts_with("<|begin_of_text|><|start|>user<|message|>hello<|eot|>"));
+        assert!(prompt.ends_with("<|start|>assistant to=user<|message|>"));
     }
 }

@@ -320,3 +320,69 @@ pub fn logit_softcap_inplace(logits: &mut [f32], output_multiplier: f32, softcap
         vec_scale_inplace(logits, output_multiplier);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rmsnorm_variants_behave_consistently() {
+        let x = [1.0f32, -2.0, 3.0, -4.0];
+        let w = [0.5f32, -0.25, 0.0, 1.0];
+        let w_plus_1: Vec<f32> = w.iter().map(|&v| v + 1.0).collect();
+
+        let mut out_1p = [0.0f32; 4];
+        let mut out_std = [0.0f32; 4];
+        rmsnorm_1p(&mut out_1p, &x, &w, 1, 4, 1e-5);
+        rmsnorm(&mut out_std, &x, &w_plus_1, 1, 4, 1e-5);
+        for (a, b) in out_1p.iter().zip(out_std.iter()) {
+            assert!((a - b).abs() < 1e-6, "a={a}, b={b}");
+        }
+
+        let mut noscale = [0.0f32; 4];
+        rmsnorm_noscale(&mut noscale, &x, 1, 4, 1e-5);
+        let rms: f32 = (noscale.iter().map(|v| v * v).sum::<f32>() / 4.0).sqrt();
+        assert!((rms - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn layernorm_zero_mean_unit_var() {
+        let x = [2.0f32, 4.0, 6.0, 8.0];
+        let w = [1.0f32; 4];
+        let b = [0.0f32; 4];
+        let mut out = [0.0f32; 4];
+        layernorm(&mut out, &x, &w, &b, 1, 4, 1e-6);
+        let mean: f32 = out.iter().sum::<f32>() / 4.0;
+        let var: f32 = out.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / 4.0;
+        assert!(mean.abs() < 1e-5);
+        assert!((var - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn activations_softmax_and_softcap() {
+        let mut g = [0.0f32, 1.0, -1.0];
+        let u = [2.0f32, 3.0, 4.0];
+        swiglu_inplace(&mut g, &u);
+        assert!(g[0].abs() < 1e-6);
+        assert!((g[1] - (1.0 / (1.0 + (-1.0f32).exp())) * 3.0).abs() < 1e-6);
+
+        let mut x = [0.0f32, 1.0, -1.0];
+        exact_gelu_inplace(&mut x);
+        assert!(x[0].abs() < 1e-6);
+        assert!((x[1] - 0.8413447).abs() < 1e-5);
+        assert!((x[2] - (-0.15865526)).abs() < 1e-5);
+
+        let mut logits = [1.0f32, 2.0, 3.0];
+        softmax_inplace(&mut logits);
+        let sum: f32 = logits.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert!(logits[2] > logits[1] && logits[1] > logits[0]);
+
+        let mut cap = [100.0f32, -100.0, 0.0];
+        logit_softcap_inplace(&mut cap, 0.2, 20.0);
+        let expected = 20.0 * 1.0f32.tanh();
+        assert!((cap[0] - expected).abs() < 1e-5);
+        assert!((cap[1] + expected).abs() < 1e-5);
+        assert!(cap[2].abs() < 1e-6);
+    }
+}
