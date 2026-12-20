@@ -7,7 +7,9 @@
 | Module | Responsibility |
 | --- | --- |
 | `src/mmap.rs` | Safe POSIX `mmap`/`munmap` wrapper for zero-copy weight access across multi-shard 30B checkpoints |
-| `src/safetensors.rs` | Single and sharded HuggingFace `.safetensors` parser and tensor index |
+| `src/safetensors.rs` | Unified zero-copy loader for `.safetensors`, `.muse`, and `.gguf` shards |
+| `src/gguf.rs` | Pure-Rust GGUF v2/v3 parser, llama.cpp tensor name mapper, and embedded config/tokenizer extractor |
+| `src/muse_format.rs` | Compact 64-byte-aligned `.muse` binary checkpoint writer and `Q8_0`/`Q4_0` quantizer |
 | `src/config.rs` | `MuseGlimmerConfig` (`text_config` + `vision_config`) parser with 30B defaults |
 | `src/tensor.rs` | `DType` (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`), `TensorView`, conversion and quantization helpers |
 | `src/threadpool.rs` | Persistent condvar-synchronized worker thread pool (`parallel_for`) |

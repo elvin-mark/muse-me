@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::gguf::{self, GgufValue, GGUF_MAGIC};
 use crate::json::JsonValue;
 use crate::mmap::MmapFile;
 use crate::muse_format::MUSE_MAGIC;
@@ -18,29 +19,63 @@ struct TensorEntry {
     data_end: usize,
 }
 
-/// Collection of memory-mapped `.safetensors` shards indexed by tensor name.
+/// Collection of memory-mapped weight files (`.safetensors`, `.muse`, or `.gguf`).
 pub struct SafetensorsStore {
     shards: Vec<MmapFile>,
     tensors: HashMap<String, TensorEntry>,
+    gguf_meta: HashMap<String, GgufValue>,
 }
 
 impl SafetensorsStore {
-    /// Load all `.safetensors` files from a model directory (or a single `.safetensors` file).
+    /// Load all weight shards from a model directory or a single `.safetensors`/`.muse`/`.gguf` file.
     pub fn open(path: &Path) -> Result<Self> {
         let shard_paths = discover_shards(path)?;
         if shard_paths.is_empty() {
             return Err(Error::Safetensors(format!(
-                "no .safetensors files found in '{}'",
+                "no .safetensors, .muse, or .gguf files found in '{}'",
                 path.display()
             )));
         }
 
         let mut shards = Vec::with_capacity(shard_paths.len());
         let mut tensors = HashMap::new();
+        let mut gguf_meta = HashMap::new();
 
         for (shard_idx, spath) in shard_paths.iter().enumerate() {
             let mmap = MmapFile::open(spath)?;
             let bytes = mmap.as_slice();
+            if bytes.len() >= 4 && &bytes[0..4] == GGUF_MAGIC {
+                let parsed = gguf::parse_gguf(bytes)?;
+                for (k, v) in parsed.meta {
+                    gguf_meta.insert(k, v);
+                }
+                for t in parsed.tensors {
+                    if let Some(alias) = gguf::map_gguf_tensor_name(&t.name) {
+                        tensors.insert(
+                            alias,
+                            TensorEntry {
+                                shard_idx,
+                                dtype: t.dtype,
+                                shape: t.shape.clone(),
+                                data_start: t.data_start,
+                                data_end: t.data_end,
+                            },
+                        );
+                    }
+                    tensors.insert(
+                        t.name,
+                        TensorEntry {
+                            shard_idx,
+                            dtype: t.dtype,
+                            shape: t.shape,
+                            data_start: t.data_start,
+                            data_end: t.data_end,
+                        },
+                    );
+                }
+                shards.push(mmap);
+                continue;
+            }
             let (header_str, data_base) = if bytes.len() >= 16 && &bytes[0..8] == MUSE_MAGIC {
                 let header_len = u64::from_le_bytes(
                     bytes[8..16]
@@ -154,7 +189,16 @@ impl SafetensorsStore {
             shards.push(mmap);
         }
 
-        Ok(Self { shards, tensors })
+        Ok(Self {
+            shards,
+            tensors,
+            gguf_meta,
+        })
+    }
+
+    /// Borrow merged GGUF metadata (non-empty when loaded from `.gguf` files).
+    pub fn gguf_meta(&self) -> &HashMap<String, GgufValue> {
+        &self.gguf_meta
     }
 
     /// Look up a tensor by exact name.
@@ -199,6 +243,7 @@ fn discover_shards(path: &Path) -> Result<Vec<PathBuf>> {
         return Ok(vec![path.to_path_buf()]);
     }
     let mut muse_files = Vec::new();
+    let mut gguf_files = Vec::new();
     let mut st_files = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -206,6 +251,7 @@ fn discover_shards(path: &Path) -> Result<Vec<PathBuf>> {
         if p.is_file() {
             match p.extension().and_then(|e| e.to_str()) {
                 Some("muse") => muse_files.push(p),
+                Some("gguf") => gguf_files.push(p),
                 Some("safetensors") => st_files.push(p),
                 _ => {}
             }
@@ -214,6 +260,10 @@ fn discover_shards(path: &Path) -> Result<Vec<PathBuf>> {
     if !muse_files.is_empty() {
         muse_files.sort();
         return Ok(muse_files);
+    }
+    if !gguf_files.is_empty() {
+        gguf_files.sort();
+        return Ok(gguf_files);
     }
     st_files.sort();
     Ok(st_files)

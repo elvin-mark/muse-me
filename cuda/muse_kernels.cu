@@ -41,6 +41,39 @@ __device__ __forceinline__ float load_weight(
         uint8_t packed = blk[4 + (in_blk >> 1)];
         int nib = (in_blk & 1) ? static_cast<int>(packed >> 4) : static_cast<int>(packed & 0x0F);
         return scale * static_cast<float>(nib - 8);
+    } else if (dtype == MUSE_DTYPE_GGML_Q8_0) {
+        size_t blocks_per_row = static_cast<size_t>(k >> 5);
+        size_t blk_idx = row * blocks_per_row + static_cast<size_t>(col >> 5);
+        const uint8_t *blk = reinterpret_cast<const uint8_t *>(w) + blk_idx * 34;
+        float scale = __half2float(*reinterpret_cast<const __half *>(blk));
+        int8_t q = static_cast<int8_t>(blk[2 + (col & 31)]);
+        return scale * static_cast<float>(q);
+    } else if (dtype == MUSE_DTYPE_GGML_Q4_0) {
+        size_t blocks_per_row = static_cast<size_t>(k >> 5);
+        size_t blk_idx = row * blocks_per_row + static_cast<size_t>(col >> 5);
+        const uint8_t *blk = reinterpret_cast<const uint8_t *>(w) + blk_idx * 18;
+        float scale = __half2float(*reinterpret_cast<const __half *>(blk));
+        int in_blk = col & 31;
+        uint8_t packed = blk[2 + (in_blk & 15)];
+        int nib = (in_blk < 16) ? static_cast<int>(packed & 0x0F) : static_cast<int>(packed >> 4);
+        return scale * static_cast<float>(nib - 8);
+    } else if (dtype == MUSE_DTYPE_GGML_Q4_K) {
+        size_t blocks_per_row = static_cast<size_t>(k >> 8);
+        size_t blk_idx = row * blocks_per_row + static_cast<size_t>(col >> 8);
+        const uint8_t *blk = reinterpret_cast<const uint8_t *>(w) + blk_idx * 144;
+        float d = __half2float(*reinterpret_cast<const __half *>(blk));
+        float dmin = __half2float(*reinterpret_cast<const __half *>(blk + 2));
+        const uint8_t *scales = blk + 4;
+        const uint8_t *qs = blk + 16;
+        int in_blk = col & 255;
+        int chunk = in_blk >> 6;
+        int rem = in_blk & 63;
+        int j = (rem < 32) ? (2 * chunk) : (2 * chunk + 1);
+        uint8_t sc = (j < 4) ? (scales[j] & 63) : ((scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4));
+        uint8_t m = (j < 4) ? (scales[j + 4] & 63) : ((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
+        uint8_t byte = qs[chunk * 32 + (rem & 31)];
+        int nib = (rem < 32) ? static_cast<int>(byte & 0x0F) : static_cast<int>(byte >> 4);
+        return d * static_cast<float>(sc) * static_cast<float>(nib) - dmin * static_cast<float>(m);
     }
     return 0.0f;
 }

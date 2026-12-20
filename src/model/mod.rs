@@ -49,10 +49,28 @@ impl InferenceSession {
 }
 
 impl MuseGlimmerModel {
-    /// Load a Muse-Glimmer HuggingFace model directory (`config.json`, `*.safetensors`, optional `tokenizer.json`).
-    pub fn load(model_dir: &Path, device: Device, num_threads: usize) -> Result<Self> {
-        let config = MuseGlimmerConfig::from_path(model_dir)?;
-        let store = SafetensorsStore::open(model_dir)?;
+    /// Load a Muse-Glimmer model from a HuggingFace directory (`*.safetensors`),
+    /// quantized `.muse` directory, or standalone/directory `.gguf` file(s).
+    pub fn load(model_path: &Path, device: Device, num_threads: usize) -> Result<Self> {
+        let store = SafetensorsStore::open(model_path)?;
+        let base_dir = if model_path.is_dir() {
+            model_path
+        } else {
+            model_path.parent().unwrap_or(Path::new("."))
+        };
+
+        let cfg_file = base_dir.join("config.json");
+        let config = if cfg_file.is_file() {
+            MuseGlimmerConfig::from_path(&cfg_file)?
+        } else if !store.gguf_meta().is_empty() {
+            crate::gguf::config_from_gguf(store.gguf_meta())?
+        } else {
+            return Err(Error::Config(format!(
+                "no config.json found in '{}' and no GGUF metadata available",
+                base_dir.display()
+            )));
+        };
+
         let backend = Backend::new(device, num_threads)?;
         let decoder = TextDecoder::load(&config.text, &store)?;
         let vision = if let Some(ref vcfg) = config.vision {
@@ -72,9 +90,11 @@ impl MuseGlimmerModel {
             None
         };
 
-        let tok_path = model_dir.join("tokenizer.json");
+        let tok_path = base_dir.join("tokenizer.json");
         let tokenizer = if tok_path.is_file() {
             Some(Tokenizer::from_file(&tok_path)?)
+        } else if !store.gguf_meta().is_empty() {
+            crate::gguf::tokenizer_from_gguf(store.gguf_meta())
         } else {
             None
         };

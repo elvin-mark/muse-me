@@ -97,6 +97,32 @@ impl Tokenizer {
         })
     }
 
+    /// Construct directly from vocabulary list, special tokens, and BPE merge pairs (used by GGUF).
+    pub fn from_parts(
+        id_to_token: Vec<String>,
+        mut special_tokens: Vec<(String, u32)>,
+        merge_pairs: Vec<(String, String)>,
+    ) -> Self {
+        let mut token_to_id = HashMap::with_capacity(id_to_token.len());
+        for (id, tok) in id_to_token.iter().enumerate() {
+            token_to_id.insert(tok.clone(), id as u32);
+        }
+        special_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        let mut merges = HashMap::with_capacity(merge_pairs.len());
+        for (rank, pair) in merge_pairs.into_iter().enumerate() {
+            merges.insert(pair, rank);
+        }
+        let (byte_encoder, byte_decoder) = build_gpt2_byte_tables();
+        Self {
+            token_to_id,
+            id_to_token,
+            merges,
+            special_tokens,
+            byte_encoder,
+            byte_decoder,
+        }
+    }
+
     /// Look up a token ID by exact string.
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
         self.token_to_id.get(token).copied()

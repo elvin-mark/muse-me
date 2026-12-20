@@ -4,6 +4,7 @@
 pub mod cli;
 pub mod config;
 pub mod error;
+pub mod gguf;
 pub mod image;
 pub mod json;
 pub mod kernels;

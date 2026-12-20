@@ -9,11 +9,14 @@ extern "C" {
 #endif
 
 // Matches Rust `DType` enum discriminants.
-#define MUSE_DTYPE_F32  0
-#define MUSE_DTYPE_F16  1
-#define MUSE_DTYPE_BF16 2
-#define MUSE_DTYPE_Q8_0 3
-#define MUSE_DTYPE_Q4_0 4
+#define MUSE_DTYPE_F32       0
+#define MUSE_DTYPE_F16       1
+#define MUSE_DTYPE_BF16      2
+#define MUSE_DTYPE_Q8_0      3
+#define MUSE_DTYPE_Q4_0      4
+#define MUSE_DTYPE_GGML_Q8_0 5
+#define MUSE_DTYPE_GGML_Q4_0 6
+#define MUSE_DTYPE_GGML_Q4_K 7
 
 int muse_cuda_init(int device_id);
 void *muse_cuda_malloc(size_t bytes);

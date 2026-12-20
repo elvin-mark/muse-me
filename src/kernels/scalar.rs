@@ -96,6 +96,69 @@ pub fn dot_f32_bytes_scalar(x: &[f32], w_bytes: &[u8], dtype: DType) -> f32 {
             }
             sum
         }
+        DType::GgmlQ8_0 => {
+            let mut sum = 0.0f32;
+            for (b_idx, chunk) in w_bytes.as_chunks::<34>().0.iter().enumerate() {
+                let scale = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let base = b_idx * 32;
+                let mut acc = 0.0f32;
+                for i in 0..32 {
+                    acc += x[base + i] * (chunk[2 + i] as i8) as f32;
+                }
+                sum += acc * scale;
+            }
+            sum
+        }
+        DType::GgmlQ4_0 => {
+            let mut sum = 0.0f32;
+            for (b_idx, chunk) in w_bytes.as_chunks::<18>().0.iter().enumerate() {
+                let scale = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let base = b_idx * 32;
+                let mut acc = 0.0f32;
+                for i in 0..16 {
+                    let byte = chunk[2 + i];
+                    let lo = (byte & 0x0F) as i32 - 8;
+                    let hi = (byte >> 4) as i32 - 8;
+                    acc += x[base + i] * lo as f32 + x[base + 16 + i] * hi as f32;
+                }
+                sum += acc * scale;
+            }
+            sum
+        }
+        DType::GgmlQ4K => {
+            let mut sum = 0.0f32;
+            for (b_idx, chunk) in w_bytes.as_chunks::<144>().0.iter().enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
+                let scales = &chunk[4..16];
+                let qs = &chunk[16..144];
+                let base = b_idx * 256;
+                for c in 0..4 {
+                    let (sc0, m0) = crate::tensor::ggml_k4_scale_min(2 * c, scales);
+                    let (sc1, m1) = crate::tensor::ggml_k4_scale_min(2 * c + 1, scales);
+                    let d1 = d * sc0 as f32;
+                    let min1 = dmin * m0 as f32;
+                    let d2 = d * sc1 as f32;
+                    let min2 = dmin * m1 as f32;
+                    let q = &qs[c * 32..(c + 1) * 32];
+                    let off = base + c * 64;
+                    let mut acc0 = 0.0f32;
+                    let mut acc1 = 0.0f32;
+                    let mut xsum0 = 0.0f32;
+                    let mut xsum1 = 0.0f32;
+                    for l in 0..32 {
+                        let x0 = x[off + l];
+                        let x1 = x[off + 32 + l];
+                        acc0 += x0 * (q[l] & 0x0F) as f32;
+                        acc1 += x1 * (q[l] >> 4) as f32;
+                        xsum0 += x0;
+                        xsum1 += x1;
+                    }
+                    sum += d1 * acc0 - min1 * xsum0 + d2 * acc1 - min2 * xsum1;
+                }
+            }
+            sum
+        }
     }
 }
 

@@ -7,8 +7,8 @@
 - **Zero-Copy On-the-Fly BF16/F16/Q8_0/Q4_0 Decoding**:
   - `BF16` weights widen in registers (`_mm256_cvtepu16_epi32` + `_mm256_slli_epi32(16)`).
   - `F16` weights use hardware `F16C` (`_mm256_cvtph_ps`).
-  - `Q8_0` (`dot_q8_0_avx2`) widens 32 signed 8-bit weights per block directly into FMA accumulators.
-  - `Q4_0` (`dot_q4_0_avx2`) unpacks 16 packed bytes into 32 signed 4-bit nibbles via SIMD `_mm_unpacklo_epi8`/`_mm_unpackhi_epi8` and accumulates with FMA.
+  - `Q8_0` (`dot_q8_0_avx2`, `dot_ggml_q8_0_avx2`) widens 32 signed 8-bit weights per block directly into FMA accumulators (both `f32`-scale `.muse` and `f16`-scale GGML layouts).
+  - `Q4_0` (`dot_q4_0_avx2`, `dot_ggml_q4_0_avx2`) unpacks 16 packed bytes into 32 signed 4-bit nibbles via SIMD and accumulates with FMA (supporting both interleaved `.muse` and split-half GGML layouts), plus `Q4_K` super-block decoding.
 - **Persistent Thread Pool (`src/threadpool.rs`)**: Spawns worker threads once at model load and partitions output rows across threads with minimal synchronization overhead.
 - **Zero-Allocation Hot Loop**: `DecoderScratch` and `KvCache` buffers are allocated once per `InferenceSession` and reused across all decode steps.
 - **Precomputed RoPE Tables**: `cos`/`sin` tables are computed once per unique `rope_theta` at load time, avoiding `pow`/`sin`/`cos` during inference.

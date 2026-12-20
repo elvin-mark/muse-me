@@ -31,5 +31,6 @@ python3 scripts/cross_verify.py
 Expected tolerances:
 - **F32**: `max_abs_err < 1e-4`, `cos_sim > 0.999999`, 100% argmax token match
 - **BF16**: `max_abs_err < 3e-2`, `cos_sim > 0.999`, 100% argmax token match
-- **Q8_0**: `max_abs_err < 1e-2` (text), `cos_sim >= 0.998`, 100% argmax token match
-- **Q4_0**: `max_abs_err < 1e-1` (text), `cos_sim >= 0.90` against unquantized FP32 Transformers
+- **Q8_0 (`.muse`)**: `max_abs_err < 1e-4` vs. dequantized HF (`cos_sim = 1.000000`), `cos_sim >= 0.998` vs. unquantized FP32
+- **Q4_0 (`.muse`)**: `max_abs_err < 1e-4` vs. dequantized HF (`cos_sim = 1.000000`), `cos_sim >= 0.90` vs. unquantized FP32
+- **Standalone GGUF v3 (`Q8_0` & `Q4_0`)**: `max_abs_err < 1e-4` vs. dequantized HF (`cos_sim = 1.000000`, 100% argmax match) with no external `config.json` or `tokenizer.json`

@@ -13,6 +13,12 @@ pub enum DType {
     BF16 = 2,
     Q8_0 = 3,
     Q4_0 = 4,
+    /// GGML Q8_0: 34 bytes per 32 elements (`f16` scale + 32 x `i8`).
+    GgmlQ8_0 = 5,
+    /// GGML Q4_0: 18 bytes per 32 elements (`f16` scale + 16 packed bytes, split-half nibbles).
+    GgmlQ4_0 = 6,
+    /// GGML Q4_K: 144 bytes per 256 elements (super-block with 6-bit sub-block scales & mins).
+    GgmlQ4K = 7,
 }
 
 impl DType {
@@ -38,6 +44,9 @@ impl DType {
             DType::BF16 => "BF16",
             DType::Q8_0 => "Q8_0",
             DType::Q4_0 => "Q4_0",
+            DType::GgmlQ8_0 => "GGML_Q8_0",
+            DType::GgmlQ4_0 => "GGML_Q4_0",
+            DType::GgmlQ4K => "GGML_Q4_K",
         }
     }
 
@@ -46,7 +55,7 @@ impl DType {
         match self {
             DType::F32 => Some(4),
             DType::F16 | DType::BF16 => Some(2),
-            DType::Q8_0 | DType::Q4_0 => None,
+            DType::Q8_0 | DType::Q4_0 | DType::GgmlQ8_0 | DType::GgmlQ4_0 | DType::GgmlQ4K => None,
         }
     }
 
@@ -57,6 +66,9 @@ impl DType {
             DType::F16 | DType::BF16 => cols * 2,
             DType::Q8_0 => (cols / 32) * std::mem::size_of::<BlockQ8_0>(),
             DType::Q4_0 => (cols / 32) * std::mem::size_of::<BlockQ4_0>(),
+            DType::GgmlQ8_0 => (cols / 32) * 34,
+            DType::GgmlQ4_0 => (cols / 32) * 18,
+            DType::GgmlQ4K => (cols / 256) * 144,
         }
     }
 }
@@ -201,6 +213,73 @@ pub fn decode_to_f32(src: &[u8], dtype: DType, out: &mut [f32]) {
                 }
             }
         }
+        DType::GgmlQ8_0 => {
+            for (b_idx, chunk) in src.as_chunks::<34>().0.iter().enumerate() {
+                let scale = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let base = b_idx * 32;
+                for i in 0..32 {
+                    if base + i < out.len() {
+                        out[base + i] = (chunk[2 + i] as i8) as f32 * scale;
+                    }
+                }
+            }
+        }
+        DType::GgmlQ4_0 => {
+            for (b_idx, chunk) in src.as_chunks::<18>().0.iter().enumerate() {
+                let scale = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let base = b_idx * 32;
+                for i in 0..16 {
+                    let byte = chunk[2 + i];
+                    let lo = (byte & 0x0F) as i32 - 8;
+                    let hi = (byte >> 4) as i32 - 8;
+                    if base + i < out.len() {
+                        out[base + i] = lo as f32 * scale;
+                    }
+                    if base + 16 + i < out.len() {
+                        out[base + 16 + i] = hi as f32 * scale;
+                    }
+                }
+            }
+        }
+        DType::GgmlQ4K => {
+            for (b_idx, chunk) in src.as_chunks::<144>().0.iter().enumerate() {
+                let d = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([chunk[2], chunk[3]]));
+                let scales = &chunk[4..16];
+                let qs = &chunk[16..144];
+                let base = b_idx * 256;
+                for c in 0..4 {
+                    let (sc0, m0) = ggml_k4_scale_min(2 * c, scales);
+                    let (sc1, m1) = ggml_k4_scale_min(2 * c + 1, scales);
+                    let d1 = d * sc0 as f32;
+                    let min1 = dmin * m0 as f32;
+                    let d2 = d * sc1 as f32;
+                    let min2 = dmin * m1 as f32;
+                    let q = &qs[c * 32..(c + 1) * 32];
+                    let off = base + c * 64;
+                    for l in 0..32 {
+                        if off + l < out.len() {
+                            out[off + l] = d1 * (q[l] & 0x0F) as f32 - min1;
+                        }
+                        if off + 32 + l < out.len() {
+                            out[off + 32 + l] = d2 * (q[l] >> 4) as f32 - min2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Unpack 6-bit scale and min for sub-block `j` (`0..8`) in a GGML `Q4_K` super-block.
+#[inline]
+pub fn ggml_k4_scale_min(j: usize, scales: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        let sc = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+        (sc, m)
     }
 }
 
