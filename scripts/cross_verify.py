@@ -1389,6 +1389,243 @@ def run_gguf_q4k_parity_suite():
             assert int(np.argmax(hf_logits_steps[s])) == int(np.argmax(rust_logits[s]))
 
 
+def export_llamacpp_mmproj_gguf(
+    cfg: MuseGlimmerConfig,
+    hf_model: MuseGlimmerForConditionalGeneration,
+    out_path: Path,
+    quant_mode: str = "q8_0",
+) -> dict[str, torch.Tensor]:
+    """Export a separate llama.cpp `muse-glimmer-1.5` mmproj GGUF (`general.architecture="clip"`,
+    `general.type="mmproj"`, split 4D `v.patch_embd.weight` + `.1`, and `mm.0`/`mm.1`/`mm.2`)."""
+    vcfg = cfg.vision_config
+    tcfg = cfg.text_config
+    alignment = 32
+
+    def pack_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    def pack_kv_str(k: str, v: str) -> bytes:
+        return pack_str(k) + struct.pack("<I", 8) + pack_str(v)
+
+    def pack_kv_u32(k: str, v: int) -> bytes:
+        return pack_str(k) + struct.pack("<II", 4, int(v))
+
+    def pack_kv_f32(k: str, v: float) -> bytes:
+        return pack_str(k) + struct.pack("<If", 6, float(v))
+
+    def pack_kv_bool(k: str, v: bool) -> bytes:
+        return pack_str(k) + struct.pack("<IB", 7, 1 if v else 0)
+
+    kvs = [
+        pack_kv_str("general.architecture", "clip"),
+        pack_kv_str("general.type", "mmproj"),
+        pack_kv_u32("general.alignment", alignment),
+        pack_kv_bool("clip.has_vision_encoder", True),
+        pack_kv_u32("clip.vision.projection_dim", tcfg.hidden_size),
+        pack_kv_u32("clip.vision.patch_size", vcfg.patch_size),
+        pack_kv_u32("clip.vision.embedding_length", vcfg.hidden_size),
+        pack_kv_u32("clip.vision.feed_forward_length", vcfg.intermediate_size),
+        pack_kv_u32("clip.vision.block_count", vcfg.num_hidden_layers),
+        pack_kv_u32("clip.vision.attention.head_count", vcfg.num_attention_heads),
+        pack_kv_str("clip.vision.projector_type", "muse-glimmer-1.5"),
+        pack_kv_f32("clip.vision.attention.layer_norm_epsilon", vcfg.layer_norm_eps),
+        pack_kv_u32("clip.vision.spatial_merge_size", vcfg.merge_size),
+        pack_kv_f32("muse.vision.rope_theta", vcfg.rope_parameters["rope_theta"]),
+        # Intentionally omit pos_emb_height to test inferring pos_side from v.position_embd.weight
+        pack_kv_str("muse.vision.layer_types_unused", "placeholder"),
+    ]
+    # Add layer_types so synthetic 2-layer ViT matches exact window/full pattern
+    lt_vals = list(vcfg.layer_types)
+    lt_kv = pack_str("muse.vision.layer_types") + struct.pack("<IIQ", 9, 8, len(lt_vals))
+    for s in lt_vals:
+        lt_kv += pack_str(s)
+    kvs[-1] = lt_kv
+
+    tensor_entries = []
+    payloads = []
+    deq_sd = {}
+    cur_off = 0
+
+    def add_tensor(gname: str, arr: np.ndarray, ggml_type: int, raw_b: bytes):
+        nonlocal cur_off
+        pad = (alignment - (cur_off % alignment)) % alignment
+        if pad:
+            payloads.append(b"\x00" * pad)
+            cur_off += pad
+        ggml_dims = list(reversed(arr.shape))
+        tensor_entries.append((gname, ggml_dims, ggml_type, cur_off))
+        payloads.append(raw_b)
+        cur_off += len(raw_b)
+
+    for hf_name, param in hf_model.state_dict().items():
+        if not (
+            hf_name.startswith("model.vision_tower.")
+            or hf_name.startswith("model.vision_adapter.")
+            or hf_name.startswith("model.vision_projection.")
+        ):
+            continue
+        arr = np.ascontiguousarray(param.detach().cpu().float().numpy())
+
+        if hf_name == "model.vision_tower.patch_embedder.patch_embedding.weight":
+            # Split [v_hidden, 2 * 3 * ps * ps] -> two 4D F32 tensors [v_hidden, 3, ps, ps]
+            ps = vcfg.patch_size
+            v_hidden = arr.shape[0]
+            frame_dim = 3 * ps * ps
+            assert arr.shape[1] == 2 * frame_dim
+            w0 = np.ascontiguousarray(arr[:, :frame_dim].reshape(v_hidden, 3, ps, ps))
+            w1 = np.ascontiguousarray(arr[:, frame_dim:].reshape(v_hidden, 3, ps, ps))
+            add_tensor("v.patch_embd.weight", w0, 0, w0.tobytes())
+            add_tensor("v.patch_embd.weight.1", w1, 0, w1.tobytes())
+            deq_sd[hf_name] = torch.from_numpy(arr)
+            continue
+
+        if hf_name == "model.vision_adapter.fc1.weight":
+            gguf_name = "mm.0.weight"
+        elif hf_name == "model.vision_adapter.fc2.weight":
+            gguf_name = "mm.1.weight"
+        elif hf_name == "model.vision_projection.weight":
+            gguf_name = "mm.2.weight"
+        else:
+            gguf_name = hf_name_to_gguf(hf_name)
+
+        use_quant = (
+            arr.ndim == 2
+            and arr.shape[1] % 32 == 0
+            and arr.size >= 1024
+            and "position_embedding_table" not in hf_name
+        )
+        if use_quant and quant_mode == "q8_0":
+            raw_b, deq_arr = quantize_ggml_q8_0(arr)
+            ggml_type = 8
+        else:
+            raw_b = arr.tobytes()
+            deq_arr = arr
+            ggml_type = 0
+
+        deq_sd[hf_name] = torch.from_numpy(deq_arr)
+        add_tensor(gguf_name, arr, ggml_type, raw_b)
+
+    buf = bytearray()
+    buf += b"GGUF"
+    buf += struct.pack("<IQQ", 3, len(tensor_entries), len(kvs))
+    for kv in kvs:
+        buf += kv
+    for gname, gdims, gtype, goff in tensor_entries:
+        buf += pack_str(gname)
+        buf += struct.pack("<I", len(gdims))
+        for d in gdims:
+            buf += struct.pack("<Q", d)
+        buf += struct.pack("<IQ", gtype, goff)
+
+    hdr_pad = (alignment - (len(buf) % alignment)) % alignment
+    if hdr_pad:
+        buf += b"\x00" * hdr_pad
+    for p in payloads:
+        buf += p
+
+    out_path.write_bytes(buf)
+    return deq_sd
+
+
+def run_llamacpp_mmproj_parity_suite():
+    """Cross-verify split llama.cpp text GGUF + mmproj GGUF (both --mmproj and folder discovery)."""
+    print("\n================ CROSS-VERIFICATION (LLAMA.CPP SPLIT TEXT + MMPROJ GGUF) ================")
+    cfg, hf_fp32 = build_synthetic_model(dtype=torch.float32)
+    _, hf_deq = build_synthetic_model(dtype=torch.float32)
+    tcfg = cfg.text_config
+    vcfg = cfg.vision_config
+    patch_dim = vcfg.patch_temporal * 3 * vcfg.patch_size * vcfg.patch_size
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        model_dir = tmpdir / "split_dir"
+        model_dir.mkdir()
+        # Deliberately name text model before mmproj alphabetically (like real Muse-Glimmer + mmproj)
+        text_gguf = model_dir / "Muse-Glimmer-Q8_0.gguf"
+        mmproj_gguf = model_dir / "mmproj-Q8_0.gguf"
+
+        text_deq = export_llamacpp_muse_glimmer_gguf(cfg, hf_fp32, text_gguf, quant_mode="q8_0")
+        vis_deq = export_llamacpp_mmproj_gguf(cfg, hf_fp32, mmproj_gguf, quant_mode="q8_0")
+        merged_sd = dict(text_deq)
+        merged_sd.update(vis_deq)
+        hf_deq.load_state_dict(merged_sd, strict=True)
+        print(
+            f"  [split mmproj] wrote {text_gguf.name} ({text_gguf.stat().st_size / 1024:.1f} KB) + "
+            f"{mmproj_gguf.name} ({mmproj_gguf.stat().st_size / 1024:.1f} KB)"
+        )
+
+        # 1. Text parity when loaded via folder discovery (proving mmproj doesn't overwrite architecture)
+        prompt_ids = [1, 15, 42, 7, 88, 23, 64]
+        with torch.no_grad():
+            hf_text_l0 = hf_deq(input_ids=torch.tensor([prompt_ids], dtype=torch.long)).logits[0, -1].float().numpy()
+        out_text = tmpdir / "split_text.bin"
+        run_verify([
+            "--model", str(model_dir),
+            "--mode", "text",
+            "--tokens", ",".join(str(x) for x in prompt_ids),
+            "--decode-steps", "0",
+            "--output", str(out_text),
+        ])
+        rust_text_l0 = np.fromfile(out_text, dtype=np.float32)
+        check_close("split dir text prefill", hf_text_l0, rust_text_l0, atol=2e-2, min_cos=0.998)
+        assert int(np.argmax(hf_text_l0)) == int(np.argmax(rust_text_l0))
+
+        # 2. Vision parity via explicit --mmproj AND via folder discovery (split 4D patch_embd + mm.0/1/2)
+        torch.manual_seed(123)
+        img_grid = torch.tensor([[1, 6, 8]], dtype=torch.long)
+        img_pixels = torch.randn(48, patch_dim, dtype=torch.float32)
+        with torch.no_grad():
+            hf_img_feats = hf_deq.get_image_features(
+                pixel_values=img_pixels,
+                image_grid_thw=img_grid,
+            ).pooler_output[0].float().numpy()
+
+        in_pix = tmpdir / "split_pixels.bin"
+        img_pixels.numpy().astype(np.float32).tofile(in_pix)
+        for label, extra_args in [
+            ("explicit --mmproj", ["--model", str(text_gguf), "--mmproj", str(mmproj_gguf)]),
+            ("folder auto-discovery", ["--model", str(model_dir)]),
+        ]:
+            out_vis = tmpdir / f"split_vis_{label.replace(' ', '_')}.bin"
+            run_verify(extra_args + [
+                "--mode", "vision",
+                "--input", str(in_pix),
+                "--grid", "1,6,8",
+                "--output", str(out_vis),
+            ])
+            rust_feats = np.fromfile(out_vis, dtype=np.float32).reshape(12, tcfg.hidden_size)
+            check_close(f"split mmproj vision ({label})", hf_img_feats, rust_feats, atol=5e-2, min_cos=0.998)
+
+        # 3. Multimodal Image + Text prefill with --mmproj
+        mm_ids = [1, 10, 20] + [cfg.image_token_id] * 12 + [30, 40]
+        with torch.no_grad():
+            hf_mm_logits = hf_deq(
+                input_ids=torch.tensor([mm_ids], dtype=torch.long),
+                pixel_values=img_pixels,
+                image_grid_thw=img_grid,
+                use_cache=True,
+            ).logits[0, -1].float().numpy()
+            pre_emb = hf_deq.model.language_model.embed_tokens(torch.tensor([[1, 10, 20]])).squeeze(0).float().numpy()
+            suf_emb = hf_deq.model.language_model.embed_tokens(torch.tensor([[30, 40]])).squeeze(0).float().numpy()
+
+        combined = np.ascontiguousarray(np.concatenate([pre_emb, rust_feats, suf_emb], axis=0), dtype=np.float32)
+        in_mm = tmpdir / "split_mm_embeds.bin"
+        out_mm = tmpdir / "split_mm_logits.bin"
+        combined.tofile(in_mm)
+        run_verify([
+            "--model", str(text_gguf),
+            "--mmproj", str(mmproj_gguf),
+            "--mode", "prefill-embed",
+            "--input", str(in_mm),
+            "--decode-steps", "0",
+            "--output", str(out_mm),
+        ])
+        rust_mm_logits = np.fromfile(out_mm, dtype=np.float32)
+        check_close("split mmproj image+text prefill", hf_mm_logits, rust_mm_logits, atol=2e-2, min_cos=0.998)
+        assert int(np.argmax(hf_mm_logits)) == int(np.argmax(rust_mm_logits))
+
+
 def main():
     global DEVICE
     parser = argparse.ArgumentParser(description="Cross-verify muse-me against official HuggingFace Transformers.")
@@ -1411,6 +1648,7 @@ def main():
     run_gguf_parity_suite("q8_0")
     run_gguf_parity_suite("q4_0")
     run_llamacpp_muse_glimmer_gguf_suite()
+    run_llamacpp_mmproj_parity_suite()
     run_gguf_q4k_parity_suite()
     print(f"\nALL CROSS-VERIFICATION SUITES ON {DEVICE.upper()} PASSED!")
 

@@ -507,6 +507,7 @@ fn cmd_quantize(args: &[String]) -> Result<()> {
 /// Machine-readable tensor verification subcommand used by `scripts/cross_verify.py`.
 fn cmd_verify(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
     let mut mode = String::new();
     let mut input_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
@@ -521,6 +522,7 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--model" => model_dir = Some(PathBuf::from(next_arg(args, &mut i, "--model")?)),
+            "--mmproj" => mmproj_path = Some(PathBuf::from(next_arg(args, &mut i, "--mmproj")?)),
             "--mode" => mode = next_arg(args, &mut i, "--mode")?.to_string(),
             "--input" => input_path = Some(PathBuf::from(next_arg(args, &mut i, "--input")?)),
             "--output" => output_path = Some(PathBuf::from(next_arg(args, &mut i, "--output")?)),
@@ -546,7 +548,12 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
     let output_path =
         output_path.ok_or_else(|| Error::InvalidArg("--output is required".into()))?;
-    let model = MuseGlimmerModel::load(&model_dir, device, threads)?;
+    let model = MuseGlimmerModel::load_with_mmproj(
+        &model_dir,
+        mmproj_path.as_deref(),
+        device,
+        threads,
+    )?;
 
     match mode.as_str() {
         "text" => {
