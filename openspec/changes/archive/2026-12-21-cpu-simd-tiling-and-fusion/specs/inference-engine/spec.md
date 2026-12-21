@@ -1,0 +1,10 @@
+## MODIFIED Requirements
+
+### Requirement: High-Performance CPU and CUDA Compute Backends
+The engine MUST abstract compute kernels behind a backend interface providing:
+1. A CPU backend with runtime SIMD dispatch (`AVX-512 VNNI`, `AVX2+FMA+F16C`, `NEON`/`NEON+dotprod`, scalar fallback), a low-latency hybrid spin-wait persistent thread pool with lock-free dynamic work-stealing chunk scheduling (`parallel_for_chunks`), zero-LUT hardware-`F16C` / branchless `f16` scale decoding, SIMD-accelerated activation quantization, fused shared-input multi-output projections (`gemm_multi`), 4-row fused integer-SIMD quantized GEMV with deferred horizontal reductions (`Q8_0`/`Q8_K` activation blocks across `Q4_K`, `Q8_0`, `Q4_0`), 4×4 multi-token register-tiled quantized prefill GEMM, parallelized attention/activation kernels, precomputed RoPE tables, `madvise`-hinted memory mapping, and bounded KV caching for sliding-window layers.
+2. A CUDA backend behind `--features cuda` with templated, coalesced vectorized `.cu` kernels for all dense and quantized weight formats—including device-side `Q8_1` activation quantization, `__shared__`-cached `__dp4a` multi-row quantized decode GEMV, fused producer/multi-output/QK-norm+RoPE+KV-store kernels, CUDA Graph capture/replay on a dedicated non-blocking stream with device-side position updates and pinned host staging, automatic VRAM-budgeted layer offloading without cache thrashing, and portable multi-architecture `nvcc` builds.
+
+#### Scenario: Multi-token register-tiled prefill and fused multi-output projections on CPU
+- **WHEN** the CPU backend executes quantized (`Q8_0`, `Q4_0`, `GgmlQ8_0`, `GgmlQ4_0`, `GgmlQ4K`) prefill (`m > 1`) and decode (`m == 1`) on x86_64 or aarch64
+- **THEN** shared-input projections (`Q/K/V/Gate`, `MLP Gate/Up`) quantize activations once and execute via dynamic work-stealing chunks in a single thread-pool dispatch, prefill tiles up to 4 tokens per weight unpack, `f16` scales decode without a 256 KB LUT, and outputs match official HuggingFace `transformers` dequantized references with `cos_sim > 0.995` and exact argmax parity across prefill and multi-step decode.

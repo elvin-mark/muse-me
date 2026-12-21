@@ -2,8 +2,6 @@
 //!
 //! Supports zero-copy views over `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0` buffers.
 
-use std::sync::OnceLock;
-
 use crate::error::{Error, Result};
 
 /// Supported tensor element / quantization formats.
@@ -152,20 +150,19 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-/// Convert IEEE-754 binary16 bits to `f32` via a 64K-entry lookup table (initialized once).
+/// Fast zero-memory IEEE-754 binary16 to `f32` conversion (no 256 KB LUT cache pollution).
+///
+/// Handles the common normal-number path in 3 ALU instructions and falls back to
+/// `f16_to_f32` only for zero/subnormal/Inf/NaN exponents.
 #[inline(always)]
 pub fn f16_to_f32_fast(h: u16) -> f32 {
-    static LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
-    let table = LUT.get_or_init(|| {
-        let mut arr = vec![0.0f32; 65536].into_boxed_slice();
-        for (i, slot) in arr.iter_mut().enumerate() {
-            *slot = f16_to_f32(i as u16);
-        }
-        // SAFETY: `arr` has exact length 65536.
-        let raw = Box::into_raw(arr) as *mut [f32; 65536];
-        unsafe { Box::from_raw(raw) }
-    });
-    table[h as usize]
+    let exp = (h >> 10) & 0x1F;
+    if exp != 0 && exp != 31 {
+        let sign = ((h & 0x8000) as u32) << 16;
+        let mant = (h & 0x03FF) as u32;
+        return f32::from_bits(sign | (((exp as u32) + 112) << 23) | (mant << 13));
+    }
+    f16_to_f32(h)
 }
 
 /// Quantized 32-element activation block for integer-SIMD dot products against `Q8_0` / `Q4_0` weights.
@@ -398,6 +395,31 @@ pub fn ggml_k4_scale_min(j: usize, scales: &[u8]) -> (u8, u8) {
     }
 }
 
+/// Branchless 32-bit unpack of all 8 `(scale, min)` 6-bit pairs from a 12-byte GGML `Q4_K` header.
+///
+/// # Safety
+/// `scales_ptr` must be valid for reading 12 bytes.
+#[inline(always)]
+pub unsafe fn unpack_q4_k_scales_mins(scales_ptr: *const u8) -> ([u8; 8], [u8; 8]) {
+    let u0 = (scales_ptr as *const u32).read_unaligned().to_le();
+    let u1 = (scales_ptr.add(4) as *const u32).read_unaligned().to_le();
+    let u2 = (scales_ptr.add(8) as *const u32).read_unaligned().to_le();
+
+    let sc_lo = (u0 & 0x3F3F_3F3F).to_le_bytes();
+    let m_lo = (u1 & 0x3F3F_3F3F).to_le_bytes();
+    let sc_hi = ((u2 & 0x0F0F_0F0F) | ((u0 >> 2) & 0x3030_3030)).to_le_bytes();
+    let m_hi = (((u2 >> 4) & 0x0F0F_0F0F) | ((u1 >> 2) & 0x3030_3030)).to_le_bytes();
+
+    (
+        [
+            sc_lo[0], sc_lo[1], sc_lo[2], sc_lo[3], sc_hi[0], sc_hi[1], sc_hi[2], sc_hi[3],
+        ],
+        [
+            m_lo[0], m_lo[1], m_lo[2], m_lo[3], m_hi[0], m_hi[1], m_hi[2], m_hi[3],
+        ],
+    )
+}
+
 /// Quantize a slice of `f32` (length multiple of 32) into `Q8_0` blocks.
 pub fn quantize_row_q8_0(src: &[f32], dst: &mut [u8]) {
     debug_assert_eq!(src.len() % 32, 0);
@@ -459,6 +481,21 @@ mod tests {
         // 1.0 in f16 = 0x3C00, -2.0 = 0xC000
         assert_eq!(f16_to_f32(0x3C00), 1.0);
         assert_eq!(f16_to_f32(0xC000), -2.0);
+        // Verify fast zero-LUT f16_to_f32_fast matches exact f16_to_f32 for all 65,536 bit patterns.
+        for bits in 0u32..65536 {
+            let h = bits as u16;
+            let a = f16_to_f32(h);
+            let b = f16_to_f32_fast(h);
+            assert_eq!(a.to_bits(), b.to_bits(), "f16 mismatch at 0x{h:04x}");
+        }
+        // Verify fast u32 Q4_K scale/min unpack matches ggml_k4_scale_min.
+        let scales: [u8; 12] = [
+            0xE3, 0x9F, 0x4C, 0xD1, 0xA5, 0x72, 0xF8, 0x3B, 0x6D, 0xC4, 0x1E, 0x89,
+        ];
+        let (sc, mn) = unsafe { unpack_q4_k_scales_mins(scales.as_ptr()) };
+        for j in 0..8 {
+            assert_eq!((sc[j], mn[j]), ggml_k4_scale_min(j, &scales));
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@
 
 use crate::config::TextConfig;
 use crate::error::{Error, Result};
+use crate::kernels::cpu::MultiGemmOut;
 use crate::kernels::cuda::{GpuForwardOutcome, GpuKvCache, LayerUploadSpec};
 use crate::kernels::{scalar, Backend};
 use crate::model::kv_cache::KvCache;
@@ -453,24 +454,34 @@ impl TextDecoder {
                 cfg.norms_precentered,
             );
 
-            // 2. Q, K, V, Gate projections (O(1) handles, optimized CPU SIMD GEMV/GEMM)
+            // 2. Q, K, V, Gate projections fused (quantize `norm_x` once + 1 work-stealing dispatch)
             let wq = store.view(handles.wq);
             let wk = store.view(handles.wk);
             let wv = store.view(handles.wv);
             let wg = store.view(handles.wg);
-
-            cpu.gemm(&mut scratch.q, &scratch.norm_x, &wq, None, seq_len, q_dim, h);
-            cpu.gemm(&mut scratch.k, &scratch.norm_x, &wk, None, seq_len, kv_dim, h);
-            cpu.gemm(&mut scratch.v, &scratch.norm_x, &wv, None, seq_len, kv_dim, h);
-            cpu.gemm(
-                &mut scratch.attn_gate,
-                &scratch.norm_x,
-                &wg,
-                None,
-                seq_len,
-                q_dim,
-                h,
-            );
+            let mut qkvg_outs = [
+                MultiGemmOut {
+                    out: &mut scratch.q,
+                    w: wq,
+                    n: q_dim,
+                },
+                MultiGemmOut {
+                    out: &mut scratch.k,
+                    w: wk,
+                    n: kv_dim,
+                },
+                MultiGemmOut {
+                    out: &mut scratch.v,
+                    w: wv,
+                    n: kv_dim,
+                },
+                MultiGemmOut {
+                    out: &mut scratch.attn_gate,
+                    w: wg,
+                    n: q_dim,
+                },
+            ];
+            cpu.gemm_multi(&scratch.norm_x, &mut qkvg_outs, seq_len, h);
 
             // 3. QK-Norm
             if let Some(ref wqn) = norms.q_norm {
@@ -655,28 +666,23 @@ impl TextDecoder {
                 cfg.norms_precentered,
             );
 
-            // 11. SwiGLU MLP
+            // 11. SwiGLU MLP (fused Gate + Up projection sharing `norm_x`)
             let w_mg = store.view(handles.w_mg);
             let w_mu = store.view(handles.w_mu);
             let w_md = store.view(handles.w_md);
-            cpu.gemm(
-                &mut scratch.mlp_gate,
-                &scratch.norm_x,
-                &w_mg,
-                None,
-                seq_len,
-                inter,
-                h,
-            );
-            cpu.gemm(
-                &mut scratch.mlp_up,
-                &scratch.norm_x,
-                &w_mu,
-                None,
-                seq_len,
-                inter,
-                h,
-            );
+            let mut mlp_outs = [
+                MultiGemmOut {
+                    out: &mut scratch.mlp_gate,
+                    w: w_mg,
+                    n: inter,
+                },
+                MultiGemmOut {
+                    out: &mut scratch.mlp_up,
+                    w: w_mu,
+                    n: inter,
+                },
+            ];
+            cpu.gemm_multi(&scratch.norm_x, &mut mlp_outs, seq_len, h);
             parallel_swiglu(cpu, &mut scratch.mlp_gate, &scratch.mlp_up);
             cpu.gemm(
                 &mut scratch.mlp_down,

@@ -1,11 +1,135 @@
 //! AArch64 NEON + optional `dotprod` SIMD kernels with runtime CPU feature dispatch.
-#![allow(clippy::missing_safety_doc)]
+//!
+//! Includes fused 4-row quantized GEMV with deferred horizontal reductions, 4×4 multi-token
+//! register-tiled quantized prefill GEMM, fast `u32` `Q4_K` scale unpacking, and NEON
+//! activation quantization.
+#![allow(clippy::missing_safety_doc, clippy::needless_range_loop)]
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 
 #[cfg(target_arch = "aarch64")]
-use crate::tensor::{f16_to_f32_fast, ggml_k4_scale_min, BlockQ8KAct, BlockQ8_0Act};
+use crate::tensor::{f16_to_f32_fast, unpack_q4_k_scales_mins, BlockQ8KAct, BlockQ8_0Act};
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn dot8_u8_i16(mn: &[u8; 8], bsums: &[i16; 8]) -> i32 {
+    (mn[0] as i32 * bsums[0] as i32 + mn[1] as i32 * bsums[1] as i32)
+        + (mn[2] as i32 * bsums[2] as i32 + mn[3] as i32 * bsums[3] as i32)
+        + (mn[4] as i32 * bsums[4] as i32 + mn[5] as i32 * bsums[5] as i32)
+        + (mn[6] as i32 * bsums[6] as i32 + mn[7] as i32 * bsums[7] as i32)
+}
+
+// ============================================================================
+// NEON Activation Quantization (`Q8_0` and `Q8_K`)
+// ============================================================================
+
+/// Quantize 32 `f32` values into 32 `i8` bytes and return their exact `i32` sum.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn quantize_32_neon(p: *const f32, dst: *mut i8, vinv: float32x4_t) -> i32 {
+    let vmin = vdupq_n_f32(-127.0);
+    let vmax = vdupq_n_f32(127.0);
+
+    let q0 = vcvtnq_s32_f32(vminq_f32(vmax, vmaxq_f32(vmin, vmulq_f32(vld1q_f32(p), vinv))));
+    let q1 = vcvtnq_s32_f32(vminq_f32(
+        vmax,
+        vmaxq_f32(vmin, vmulq_f32(vld1q_f32(p.add(4)), vinv)),
+    ));
+    let q2 = vcvtnq_s32_f32(vminq_f32(
+        vmax,
+        vmaxq_f32(vmin, vmulq_f32(vld1q_f32(p.add(8)), vinv)),
+    ));
+    let q3 = vcvtnq_s32_f32(vminq_f32(
+        vmax,
+        vmaxq_f32(vmin, vmulq_f32(vld1q_f32(p.add(12)), vinv)),
+    ));
+    let q4 = vcvtnq_s32_f32(vminq_f32(
+        vmax,
+        vmaxq_f32(vmin, vmulq_f32(vld1q_f32(p.add(16)), vinv)),
+    ));
+    let q5 = vcvtnq_s32_f32(vminq_f32(
+        vmax,
+        vmaxq_f32(vmin, vmulq_f32(vld1q_f32(p.add(20)), vinv)),
+    ));
+    let q6 = vcvtnq_s32_f32(vminq_f32(
+        vmax,
+        vmaxq_f32(vmin, vmulq_f32(vld1q_f32(p.add(24)), vinv)),
+    ));
+    let q7 = vcvtnq_s32_f32(vminq_f32(
+        vmax,
+        vmaxq_f32(vmin, vmulq_f32(vld1q_f32(p.add(28)), vinv)),
+    ));
+
+    let s01 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+    let s23 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+    let s45 = vcombine_s16(vqmovn_s32(q4), vqmovn_s32(q5));
+    let s67 = vcombine_s16(vqmovn_s32(q6), vqmovn_s32(q7));
+
+    let b0 = vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23));
+    let b1 = vcombine_s8(vqmovn_s16(s45), vqmovn_s16(s67));
+    vst1q_s8(dst, b0);
+    vst1q_s8(dst.add(16), b1);
+
+    let sum16 = vaddq_s16(vaddq_s16(s01, s23), vaddq_s16(s45, s67));
+    vaddlvq_s16(sum16)
+}
+
+/// NEON-accelerated quantization of 32-element blocks into `BlockQ8_0Act`.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn quantize_activations_q8_0_neon(src: &[f32], dst: &mut [BlockQ8_0Act]) {
+    debug_assert_eq!(src.len() % 32, 0);
+    debug_assert_eq!(dst.len(), src.len() / 32);
+    let sp = src.as_ptr();
+    for (b, out) in dst.iter_mut().enumerate() {
+        let p = sp.add(b * 32);
+        let mut m0 = vabsq_f32(vld1q_f32(p));
+        let mut m1 = vabsq_f32(vld1q_f32(p.add(4)));
+        m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(p.add(8))));
+        m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(p.add(12))));
+        m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(p.add(16))));
+        m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(p.add(20))));
+        m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(p.add(24))));
+        m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(p.add(28))));
+        let amax = vmaxvq_f32(vmaxq_f32(m0, m1));
+        let scale = amax / 127.0;
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        out.sum_q = quantize_32_neon(p, out.qs.as_mut_ptr(), vdupq_n_f32(inv_scale));
+        out.scale = scale;
+    }
+}
+
+/// NEON-accelerated quantization of 256-element super-blocks into `BlockQ8KAct`.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn quantize_activations_q8_k_neon(src: &[f32], dst: &mut [BlockQ8KAct]) {
+    debug_assert_eq!(src.len() % 256, 0);
+    debug_assert_eq!(dst.len(), src.len() / 256);
+    let sp = src.as_ptr();
+    for (b, out) in dst.iter_mut().enumerate() {
+        let base = sp.add(b * 256);
+        let mut m0 = vdupq_n_f32(0.0);
+        let mut m1 = vdupq_n_f32(0.0);
+        let mut i = 0usize;
+        while i < 256 {
+            m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(base.add(i))));
+            m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(base.add(i + 4))));
+            i += 8;
+        }
+        let amax = vmaxvq_f32(vmaxq_f32(m0, m1));
+        let scale = amax / 127.0;
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let vinv = vdupq_n_f32(inv_scale);
+        for sb in 0..8 {
+            out.bsums[sb] =
+                quantize_32_neon(base.add(sb * 32), out.qs.as_mut_ptr().add(sb * 32), vinv) as i16;
+        }
+        out.scale = scale;
+    }
+}
+
+// ============================================================================
+// Dense Floating-Point Kernels (`F32`, `BF16`)
+// ============================================================================
 
 /// NEON dot product between two `f32` slices.
 #[cfg(target_arch = "aarch64")]
@@ -153,10 +277,19 @@ pub unsafe fn gemv_4rows_bf16_neon(
     [s0, s1, s2, s3]
 }
 
-/// Baseline NEON 32-element signed `i8` dot product (overflow-free for `|a| <= 128, |b| <= 127`).
+// ============================================================================
+// Integer-SIMD Quantized-Activation Kernels (NEON & ARMv8.2 `dotprod`)
+// ============================================================================
+
+/// Baseline NEON 32-element signed `i8` dot product (returns 4-lane `int32x4_t` partial sum).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn dot32_i8_neon_base(a0: int8x16_t, a1: int8x16_t, b0: int8x16_t, b1: int8x16_t) -> i32 {
+unsafe fn dot32_i8_vec_neon_base(
+    a0: int8x16_t,
+    a1: int8x16_t,
+    b0: int8x16_t,
+    b1: int8x16_t,
+) -> int32x4_t {
     let p0 = vmlal_s8(
         vmull_s8(vget_low_s8(a0), vget_low_s8(b0)),
         vget_high_s8(a0),
@@ -167,26 +300,30 @@ unsafe fn dot32_i8_neon_base(a0: int8x16_t, a1: int8x16_t, b0: int8x16_t, b1: in
         vget_high_s8(a1),
         vget_high_s8(b1),
     );
-    vaddvq_s32(vpadalq_s16(vpaddlq_s16(p0), p1))
+    vpadalq_s16(vpaddlq_s16(p0), p1)
 }
 
-/// ARMv8.2 `dotprod` 32-element signed `i8` dot product using `vdotq_s32`.
+/// ARMv8.2 `dotprod` 32-element signed `i8` dot product (returns 4-lane `int32x4_t` partial sum).
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 #[inline]
-unsafe fn dot32_i8_dotprod(a0: int8x16_t, a1: int8x16_t, b0: int8x16_t, b1: int8x16_t) -> i32 {
+unsafe fn dot32_i8_vec_dotprod(
+    a0: int8x16_t,
+    a1: int8x16_t,
+    b0: int8x16_t,
+    b1: int8x16_t,
+) -> int32x4_t {
     let acc = vdotq_s32(vdupq_n_s32(0), a0, b0);
-    let acc = vdotq_s32(acc, a1, b1);
-    vaddvq_s32(acc)
+    vdotq_s32(acc, a1, b1)
 }
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn load_scale<const GGML: bool>(blk: *const u8) -> f32 {
     if GGML {
-        f16_to_f32_fast(u16::from_le_bytes([*blk, *blk.add(1)]))
+        f16_to_f32_fast((blk as *const u16).read_unaligned().to_le())
     } else {
-        f32::from_le_bytes([*blk, *blk.add(1), *blk.add(2), *blk.add(3)])
+        f32::from_bits((blk as *const u32).read_unaligned().to_le())
     }
 }
 
@@ -197,24 +334,24 @@ pub unsafe fn dot_q8_0_q8_0_dotprod<const GGML: bool>(x: &[BlockQ8_0Act], w_byte
     let blk_bytes = if GGML { 34 } else { 36 };
     let q_off = if GGML { 2 } else { 4 };
     let wp = w_bytes.as_ptr();
-    let mut sum = 0.0f32;
+    let mut facc = vdupq_n_f32(0.0);
     for (b, xb) in x.iter().enumerate() {
         let blk = wp.add(b * blk_bytes);
-        let dw = load_scale::<GGML>(blk);
+        let dw = load_scale::<GGML>(blk) * xb.scale;
         let qp = blk.add(q_off) as *const i8;
         let xp = xb.qs.as_ptr();
-        let isum = dot32_i8_dotprod(
+        let iv = dot32_i8_vec_dotprod(
             vld1q_s8(qp),
             vld1q_s8(qp.add(16)),
             vld1q_s8(xp),
             vld1q_s8(xp.add(16)),
         );
-        sum += (dw * xb.scale) * (isum as f32);
+        facc = vfmaq_f32(facc, vdupq_n_f32(dw), vcvtq_f32_s32(iv));
     }
-    sum
+    vaddvq_f32(facc)
 }
 
-/// NEON `dotprod` 4-row GEMV: `BlockQ8_0Act` against `.muse` or GGML `Q8_0`.
+/// NEON `dotprod` 4-row GEMV with deferred horizontal reduction: `BlockQ8_0Act` against `Q8_0`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 pub unsafe fn gemv_4rows_q8_0_q8_0_dotprod<const GGML: bool>(
@@ -226,10 +363,8 @@ pub unsafe fn gemv_4rows_q8_0_q8_0_dotprod<const GGML: bool>(
 ) -> [f32; 4] {
     let blk_bytes = if GGML { 34 } else { 36 };
     let q_off = if GGML { 2 } else { 4 };
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
+    let rows = [w0, w1, w2, w3];
+    let mut facc = [vdupq_n_f32(0.0); 4];
     for (b, xb) in x.iter().enumerate() {
         let off = b * blk_bytes;
         let xp = xb.qs.as_ptr();
@@ -237,27 +372,77 @@ pub unsafe fn gemv_4rows_q8_0_q8_0_dotprod<const GGML: bool>(
         let x1 = vld1q_s8(xp.add(16));
         let xs = xb.scale;
 
-        let b0 = w0.add(off);
-        let q0 = b0.add(q_off) as *const i8;
-        s0 += (load_scale::<GGML>(b0) * xs)
-            * dot32_i8_dotprod(vld1q_s8(q0), vld1q_s8(q0.add(16)), x0, x1) as f32;
-
-        let b1 = w1.add(off);
-        let q1 = b1.add(q_off) as *const i8;
-        s1 += (load_scale::<GGML>(b1) * xs)
-            * dot32_i8_dotprod(vld1q_s8(q1), vld1q_s8(q1.add(16)), x0, x1) as f32;
-
-        let b2 = w2.add(off);
-        let q2 = b2.add(q_off) as *const i8;
-        s2 += (load_scale::<GGML>(b2) * xs)
-            * dot32_i8_dotprod(vld1q_s8(q2), vld1q_s8(q2.add(16)), x0, x1) as f32;
-
-        let b3 = w3.add(off);
-        let q3 = b3.add(q_off) as *const i8;
-        s3 += (load_scale::<GGML>(b3) * xs)
-            * dot32_i8_dotprod(vld1q_s8(q3), vld1q_s8(q3.add(16)), x0, x1) as f32;
+        for r in 0..4 {
+            let blk = rows[r].add(off);
+            let q = blk.add(q_off) as *const i8;
+            let iv = dot32_i8_vec_dotprod(vld1q_s8(q), vld1q_s8(q.add(16)), x0, x1);
+            facc[r] = vfmaq_f32(
+                facc[r],
+                vdupq_n_f32(load_scale::<GGML>(blk) * xs),
+                vcvtq_f32_s32(iv),
+            );
+        }
     }
-    [s0, s1, s2, s3]
+    [
+        vaddvq_f32(facc[0]),
+        vaddvq_f32(facc[1]),
+        vaddvq_f32(facc[2]),
+        vaddvq_f32(facc[3]),
+    ]
+}
+
+/// NEON `dotprod` 4-row × 4-token tiled prefill GEMM: loads each `Q8_0` block once for 4 tokens.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+pub unsafe fn gemm_4x4_q8_0_q8_0_dotprod<const GGML: bool>(
+    x_rows: [&[BlockQ8_0Act]; 4],
+    w_rows: [*const u8; 4],
+) -> [[f32; 4]; 4] {
+    let blk_bytes = if GGML { 34 } else { 36 };
+    let q_off = if GGML { 2 } else { 4 };
+    let nb = x_rows[0].len();
+    let mut facc = [[vdupq_n_f32(0.0); 4]; 4];
+
+    for b in 0..nb {
+        let off = b * blk_bytes;
+        let x0 = [
+            vld1q_s8(x_rows[0][b].qs.as_ptr()),
+            vld1q_s8(x_rows[1][b].qs.as_ptr()),
+            vld1q_s8(x_rows[2][b].qs.as_ptr()),
+            vld1q_s8(x_rows[3][b].qs.as_ptr()),
+        ];
+        let x1 = [
+            vld1q_s8(x_rows[0][b].qs.as_ptr().add(16)),
+            vld1q_s8(x_rows[1][b].qs.as_ptr().add(16)),
+            vld1q_s8(x_rows[2][b].qs.as_ptr().add(16)),
+            vld1q_s8(x_rows[3][b].qs.as_ptr().add(16)),
+        ];
+        let xs = [
+            x_rows[0][b].scale,
+            x_rows[1][b].scale,
+            x_rows[2][b].scale,
+            x_rows[3][b].scale,
+        ];
+        for r in 0..4 {
+            let blk = w_rows[r].add(off);
+            let dw = load_scale::<GGML>(blk);
+            let q = blk.add(q_off) as *const i8;
+            let w0 = vld1q_s8(q);
+            let w1 = vld1q_s8(q.add(16));
+            for t in 0..4 {
+                let iv = dot32_i8_vec_dotprod(w0, w1, x0[t], x1[t]);
+                facc[t][r] = vfmaq_f32(facc[t][r], vdupq_n_f32(dw * xs[t]), vcvtq_f32_s32(iv));
+            }
+        }
+    }
+
+    let mut out = [[0.0f32; 4]; 4];
+    for t in 0..4 {
+        for r in 0..4 {
+            out[t][r] = vaddvq_f32(facc[t][r]);
+        }
+    }
+    out
 }
 
 /// Baseline NEON 4-row GEMV: `BlockQ8_0Act` against `.muse` or GGML `Q8_0`.
@@ -271,10 +456,8 @@ pub unsafe fn gemv_4rows_q8_0_q8_0_neon<const GGML: bool>(
 ) -> [f32; 4] {
     let blk_bytes = if GGML { 34 } else { 36 };
     let q_off = if GGML { 2 } else { 4 };
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
+    let rows = [w0, w1, w2, w3];
+    let mut facc = [vdupq_n_f32(0.0); 4];
     for (b, xb) in x.iter().enumerate() {
         let off = b * blk_bytes;
         let xp = xb.qs.as_ptr();
@@ -282,27 +465,23 @@ pub unsafe fn gemv_4rows_q8_0_q8_0_neon<const GGML: bool>(
         let x1 = vld1q_s8(xp.add(16));
         let xs = xb.scale;
 
-        let b0 = w0.add(off);
-        let q0 = b0.add(q_off) as *const i8;
-        s0 += (load_scale::<GGML>(b0) * xs)
-            * dot32_i8_neon_base(vld1q_s8(q0), vld1q_s8(q0.add(16)), x0, x1) as f32;
-
-        let b1 = w1.add(off);
-        let q1 = b1.add(q_off) as *const i8;
-        s1 += (load_scale::<GGML>(b1) * xs)
-            * dot32_i8_neon_base(vld1q_s8(q1), vld1q_s8(q1.add(16)), x0, x1) as f32;
-
-        let b2 = w2.add(off);
-        let q2 = b2.add(q_off) as *const i8;
-        s2 += (load_scale::<GGML>(b2) * xs)
-            * dot32_i8_neon_base(vld1q_s8(q2), vld1q_s8(q2.add(16)), x0, x1) as f32;
-
-        let b3 = w3.add(off);
-        let q3 = b3.add(q_off) as *const i8;
-        s3 += (load_scale::<GGML>(b3) * xs)
-            * dot32_i8_neon_base(vld1q_s8(q3), vld1q_s8(q3.add(16)), x0, x1) as f32;
+        for r in 0..4 {
+            let blk = rows[r].add(off);
+            let q = blk.add(q_off) as *const i8;
+            let iv = dot32_i8_vec_neon_base(vld1q_s8(q), vld1q_s8(q.add(16)), x0, x1);
+            facc[r] = vfmaq_f32(
+                facc[r],
+                vdupq_n_f32(load_scale::<GGML>(blk) * xs),
+                vcvtq_f32_s32(iv),
+            );
+        }
     }
-    [s0, s1, s2, s3]
+    [
+        vaddvq_f32(facc[0]),
+        vaddvq_f32(facc[1]),
+        vaddvq_f32(facc[2]),
+        vaddvq_f32(facc[3]),
+    ]
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -315,11 +494,8 @@ unsafe fn unpack_q4_0_neon<const GGML: bool>(
     let lo = vandq_u8(packed, mask_lo);
     let hi = vshrq_n_u8::<4>(packed);
     if GGML {
-        // Split-half layout: elems 0..16 in low nibbles, 16..32 in high nibbles.
-        // Nibbles are in 0..=15 so reinterpreting as i8 is exact.
         (vreinterpretq_s8_u8(lo), vreinterpretq_s8_u8(hi))
     } else {
-        // Interleaved layout: (lo[i], hi[i]) -> (2*i, 2*i+1)
         let b0 = vzip1q_u8(lo, hi);
         let b1 = vzip2q_u8(lo, hi);
         (vreinterpretq_s8_u8(b0), vreinterpretq_s8_u8(b1))
@@ -334,19 +510,21 @@ pub unsafe fn dot_q4_0_q8_0_dotprod<const GGML: bool>(x: &[BlockQ8_0Act], w_byte
     let q_off = if GGML { 2 } else { 4 };
     let wp = w_bytes.as_ptr();
     let mask_lo = vdupq_n_u8(0x0F);
-    let mut sum = 0.0f32;
+    let mut facc = vdupq_n_f32(0.0);
+    let mut bacc = 0.0f32;
     for (b, xb) in x.iter().enumerate() {
         let blk = wp.add(b * blk_bytes);
-        let dw = load_scale::<GGML>(blk);
+        let d = load_scale::<GGML>(blk) * xb.scale;
         let (q0, q1) = unpack_q4_0_neon::<GGML>(blk.add(q_off), mask_lo);
         let xp = xb.qs.as_ptr();
-        let isum = dot32_i8_dotprod(q0, q1, vld1q_s8(xp), vld1q_s8(xp.add(16))) - 8 * xb.sum_q;
-        sum += (dw * xb.scale) * (isum as f32);
+        let iv = dot32_i8_vec_dotprod(q0, q1, vld1q_s8(xp), vld1q_s8(xp.add(16)));
+        facc = vfmaq_f32(facc, vdupq_n_f32(d), vcvtq_f32_s32(iv));
+        bacc -= d * (8 * xb.sum_q) as f32;
     }
-    sum
+    vaddvq_f32(facc) + bacc
 }
 
-/// NEON `dotprod` 4-row GEMV: `BlockQ8_0Act` against `.muse` or GGML `Q4_0`.
+/// NEON `dotprod` 4-row GEMV with deferred horizontal reduction: `BlockQ8_0Act` against `Q4_0`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 pub unsafe fn gemv_4rows_q4_0_q8_0_dotprod<const GGML: bool>(
@@ -359,35 +537,94 @@ pub unsafe fn gemv_4rows_q4_0_q8_0_dotprod<const GGML: bool>(
     let blk_bytes = if GGML { 18 } else { 20 };
     let q_off = if GGML { 2 } else { 4 };
     let mask_lo = vdupq_n_u8(0x0F);
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
+    let rows = [w0, w1, w2, w3];
+    let mut facc = [vdupq_n_f32(0.0); 4];
+    let mut bacc = [0.0f32; 4];
     for (b, xb) in x.iter().enumerate() {
         let off = b * blk_bytes;
         let xp = xb.qs.as_ptr();
         let x0 = vld1q_s8(xp);
         let x1 = vld1q_s8(xp.add(16));
         let xs = xb.scale;
-        let bias = 8 * xb.sum_q;
+        let bias = (8 * xb.sum_q) as f32;
 
-        let b0 = w0.add(off);
-        let (p0a, p0b) = unpack_q4_0_neon::<GGML>(b0.add(q_off), mask_lo);
-        s0 += (load_scale::<GGML>(b0) * xs) * (dot32_i8_dotprod(p0a, p0b, x0, x1) - bias) as f32;
-
-        let b1 = w1.add(off);
-        let (p1a, p1b) = unpack_q4_0_neon::<GGML>(b1.add(q_off), mask_lo);
-        s1 += (load_scale::<GGML>(b1) * xs) * (dot32_i8_dotprod(p1a, p1b, x0, x1) - bias) as f32;
-
-        let b2 = w2.add(off);
-        let (p2a, p2b) = unpack_q4_0_neon::<GGML>(b2.add(q_off), mask_lo);
-        s2 += (load_scale::<GGML>(b2) * xs) * (dot32_i8_dotprod(p2a, p2b, x0, x1) - bias) as f32;
-
-        let b3 = w3.add(off);
-        let (p3a, p3b) = unpack_q4_0_neon::<GGML>(b3.add(q_off), mask_lo);
-        s3 += (load_scale::<GGML>(b3) * xs) * (dot32_i8_dotprod(p3a, p3b, x0, x1) - bias) as f32;
+        for r in 0..4 {
+            let blk = rows[r].add(off);
+            let d = load_scale::<GGML>(blk) * xs;
+            let (pa, pb) = unpack_q4_0_neon::<GGML>(blk.add(q_off), mask_lo);
+            let iv = dot32_i8_vec_dotprod(pa, pb, x0, x1);
+            facc[r] = vfmaq_f32(facc[r], vdupq_n_f32(d), vcvtq_f32_s32(iv));
+            bacc[r] -= d * bias;
+        }
     }
-    [s0, s1, s2, s3]
+    [
+        vaddvq_f32(facc[0]) + bacc[0],
+        vaddvq_f32(facc[1]) + bacc[1],
+        vaddvq_f32(facc[2]) + bacc[2],
+        vaddvq_f32(facc[3]) + bacc[3],
+    ]
+}
+
+/// NEON `dotprod` 4-row × 4-token tiled prefill GEMM: unpacks each `Q4_0` block once for 4 tokens.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+pub unsafe fn gemm_4x4_q4_0_q8_0_dotprod<const GGML: bool>(
+    x_rows: [&[BlockQ8_0Act]; 4],
+    w_rows: [*const u8; 4],
+) -> [[f32; 4]; 4] {
+    let blk_bytes = if GGML { 18 } else { 20 };
+    let q_off = if GGML { 2 } else { 4 };
+    let mask_lo = vdupq_n_u8(0x0F);
+    let nb = x_rows[0].len();
+    let mut facc = [[vdupq_n_f32(0.0); 4]; 4];
+    let mut bacc = [[0.0f32; 4]; 4];
+
+    for b in 0..nb {
+        let off = b * blk_bytes;
+        let x0 = [
+            vld1q_s8(x_rows[0][b].qs.as_ptr()),
+            vld1q_s8(x_rows[1][b].qs.as_ptr()),
+            vld1q_s8(x_rows[2][b].qs.as_ptr()),
+            vld1q_s8(x_rows[3][b].qs.as_ptr()),
+        ];
+        let x1 = [
+            vld1q_s8(x_rows[0][b].qs.as_ptr().add(16)),
+            vld1q_s8(x_rows[1][b].qs.as_ptr().add(16)),
+            vld1q_s8(x_rows[2][b].qs.as_ptr().add(16)),
+            vld1q_s8(x_rows[3][b].qs.as_ptr().add(16)),
+        ];
+        let xs = [
+            x_rows[0][b].scale,
+            x_rows[1][b].scale,
+            x_rows[2][b].scale,
+            x_rows[3][b].scale,
+        ];
+        let xbias = [
+            (8 * x_rows[0][b].sum_q) as f32,
+            (8 * x_rows[1][b].sum_q) as f32,
+            (8 * x_rows[2][b].sum_q) as f32,
+            (8 * x_rows[3][b].sum_q) as f32,
+        ];
+        for r in 0..4 {
+            let blk = w_rows[r].add(off);
+            let dw = load_scale::<GGML>(blk);
+            let (pa, pb) = unpack_q4_0_neon::<GGML>(blk.add(q_off), mask_lo);
+            for t in 0..4 {
+                let d = dw * xs[t];
+                let iv = dot32_i8_vec_dotprod(pa, pb, x0[t], x1[t]);
+                facc[t][r] = vfmaq_f32(facc[t][r], vdupq_n_f32(d), vcvtq_f32_s32(iv));
+                bacc[t][r] -= d * xbias[t];
+            }
+        }
+    }
+
+    let mut out = [[0.0f32; 4]; 4];
+    for t in 0..4 {
+        for r in 0..4 {
+            out[t][r] = vaddvq_f32(facc[t][r]) + bacc[t][r];
+        }
+    }
+    out
 }
 
 /// Baseline NEON 4-row GEMV: `BlockQ8_0Act` against `.muse` or GGML `Q4_0`.
@@ -402,85 +639,74 @@ pub unsafe fn gemv_4rows_q4_0_q8_0_neon<const GGML: bool>(
     let blk_bytes = if GGML { 18 } else { 20 };
     let q_off = if GGML { 2 } else { 4 };
     let mask_lo = vdupq_n_u8(0x0F);
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
+    let rows = [w0, w1, w2, w3];
+    let mut facc = [vdupq_n_f32(0.0); 4];
+    let mut bacc = [0.0f32; 4];
     for (b, xb) in x.iter().enumerate() {
         let off = b * blk_bytes;
         let xp = xb.qs.as_ptr();
         let x0 = vld1q_s8(xp);
         let x1 = vld1q_s8(xp.add(16));
         let xs = xb.scale;
-        let bias = 8 * xb.sum_q;
+        let bias = (8 * xb.sum_q) as f32;
 
-        let b0 = w0.add(off);
-        let (p0a, p0b) = unpack_q4_0_neon::<GGML>(b0.add(q_off), mask_lo);
-        s0 += (load_scale::<GGML>(b0) * xs) * (dot32_i8_neon_base(p0a, p0b, x0, x1) - bias) as f32;
-
-        let b1 = w1.add(off);
-        let (p1a, p1b) = unpack_q4_0_neon::<GGML>(b1.add(q_off), mask_lo);
-        s1 += (load_scale::<GGML>(b1) * xs) * (dot32_i8_neon_base(p1a, p1b, x0, x1) - bias) as f32;
-
-        let b2 = w2.add(off);
-        let (p2a, p2b) = unpack_q4_0_neon::<GGML>(b2.add(q_off), mask_lo);
-        s2 += (load_scale::<GGML>(b2) * xs) * (dot32_i8_neon_base(p2a, p2b, x0, x1) - bias) as f32;
-
-        let b3 = w3.add(off);
-        let (p3a, p3b) = unpack_q4_0_neon::<GGML>(b3.add(q_off), mask_lo);
-        s3 += (load_scale::<GGML>(b3) * xs) * (dot32_i8_neon_base(p3a, p3b, x0, x1) - bias) as f32;
+        for r in 0..4 {
+            let blk = rows[r].add(off);
+            let d = load_scale::<GGML>(blk) * xs;
+            let (pa, pb) = unpack_q4_0_neon::<GGML>(blk.add(q_off), mask_lo);
+            let iv = dot32_i8_vec_neon_base(pa, pb, x0, x1);
+            facc[r] = vfmaq_f32(facc[r], vdupq_n_f32(d), vcvtq_f32_s32(iv));
+            bacc[r] -= d * bias;
+        }
     }
-    [s0, s1, s2, s3]
+    [
+        vaddvq_f32(facc[0]) + bacc[0],
+        vaddvq_f32(facc[1]) + bacc[1],
+        vaddvq_f32(facc[2]) + bacc[2],
+        vaddvq_f32(facc[3]) + bacc[3],
+    ]
 }
 
-/// Helper: evaluate one GGML `Q4_K` super-block (144B) against a pre-loaded `BlockQ8KAct` using `dotprod`.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "dotprod")]
-#[inline]
-unsafe fn q4_k_superblock_dotprod(blk: *const u8, xb: &BlockQ8KAct, mask_lo: uint8x16_t) -> f32 {
-    let d = f16_to_f32_fast(u16::from_le_bytes([*blk, *blk.add(1)]));
-    let dmin = f16_to_f32_fast(u16::from_le_bytes([*blk.add(2), *blk.add(3)]));
-    let scales = std::slice::from_raw_parts(blk.add(4), 12);
-    let qs = blk.add(16);
-    let xp = xb.qs.as_ptr();
-
-    let mut sum_pos = 0i32;
-    let mut sum_min = 0i32;
-    for c in 0..4 {
-        let (sc0, m0) = ggml_k4_scale_min(2 * c, scales);
-        let (sc1, m1) = ggml_k4_scale_min(2 * c + 1, scales);
-        sum_min += m0 as i32 * xb.bsums[2 * c] as i32 + m1 as i32 * xb.bsums[2 * c + 1] as i32;
-
-        let qptr = qs.add(c * 32);
-        let q_a = vld1q_u8(qptr);
-        let q_b = vld1q_u8(qptr.add(16));
-        let lo0 = vreinterpretq_s8_u8(vandq_u8(q_a, mask_lo));
-        let lo1 = vreinterpretq_s8_u8(vandq_u8(q_b, mask_lo));
-        let hi0 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q_a));
-        let hi1 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q_b));
-
-        let xc = xp.add(c * 64);
-        let dot0 = dot32_i8_dotprod(lo0, lo1, vld1q_s8(xc), vld1q_s8(xc.add(16)));
-        let dot1 = dot32_i8_dotprod(hi0, hi1, vld1q_s8(xc.add(32)), vld1q_s8(xc.add(48)));
-        sum_pos += sc0 as i32 * dot0 + sc1 as i32 * dot1;
-    }
-    xb.scale * (d * sum_pos as f32 - dmin * sum_min as f32)
-}
-
-/// NEON `dotprod` dot product: `BlockQ8KAct` against GGML `Q4_K` (144B / 256 elems).
+/// NEON `dotprod` dot product: `BlockQ8KAct` against GGML `Q4_K` with deferred horizontal reduction.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 pub unsafe fn dot_ggml_q4_k_q8_k_dotprod(x: &[BlockQ8KAct], w_bytes: &[u8]) -> f32 {
     let wp = w_bytes.as_ptr();
     let mask_lo = vdupq_n_u8(0x0F);
-    let mut sum = 0.0f32;
+    let mut facc = vdupq_n_f32(0.0);
+    let mut bacc = 0.0f32;
+
     for (b, xb) in x.iter().enumerate() {
-        sum += q4_k_superblock_dotprod(wp.add(b * 144), xb, mask_lo);
+        let blk = wp.add(b * 144);
+        let d = f16_to_f32_fast((blk as *const u16).read_unaligned().to_le());
+        let dmin = f16_to_f32_fast((blk.add(2) as *const u16).read_unaligned().to_le());
+        let (sc, mn) = unpack_q4_k_scales_mins(blk.add(4));
+        bacc -= (xb.scale * dmin) * dot8_u8_i16(&mn, &xb.bsums) as f32;
+
+        let qs = blk.add(16);
+        let xp = xb.qs.as_ptr();
+        let mut acc_i32 = vdupq_n_s32(0);
+        for c in 0..4 {
+            let qptr = qs.add(c * 32);
+            let q_a = vld1q_u8(qptr);
+            let q_b = vld1q_u8(qptr.add(16));
+            let lo0 = vreinterpretq_s8_u8(vandq_u8(q_a, mask_lo));
+            let lo1 = vreinterpretq_s8_u8(vandq_u8(q_b, mask_lo));
+            let hi0 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q_a));
+            let hi1 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q_b));
+
+            let xc = xp.add(c * 64);
+            let dot0 = dot32_i8_vec_dotprod(lo0, lo1, vld1q_s8(xc), vld1q_s8(xc.add(16)));
+            let dot1 = dot32_i8_vec_dotprod(hi0, hi1, vld1q_s8(xc.add(32)), vld1q_s8(xc.add(48)));
+            acc_i32 = vmlaq_n_s32(acc_i32, dot0, sc[2 * c] as i32);
+            acc_i32 = vmlaq_n_s32(acc_i32, dot1, sc[2 * c + 1] as i32);
+        }
+        facc = vfmaq_f32(facc, vdupq_n_f32(xb.scale * d), vcvtq_f32_s32(acc_i32));
     }
-    sum
+    vaddvq_f32(facc) + bacc
 }
 
-/// NEON `dotprod` 4-row GEMV: `BlockQ8KAct` against GGML `Q4_K`.
+/// NEON `dotprod` fused 4-row GEMV: loads `BlockQ8KAct` once across 4 rows and defers reduction.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 pub unsafe fn gemv_4rows_ggml_q4_k_q8_k_dotprod(
@@ -491,21 +717,133 @@ pub unsafe fn gemv_4rows_ggml_q4_k_q8_k_dotprod(
     w3: *const u8,
 ) -> [f32; 4] {
     let mask_lo = vdupq_n_u8(0x0F);
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
+    let rows = [w0, w1, w2, w3];
+    let mut facc = [vdupq_n_f32(0.0); 4];
+    let mut bacc = [0.0f32; 4];
+
     for (b, xb) in x.iter().enumerate() {
         let off = b * 144;
-        s0 += q4_k_superblock_dotprod(w0.add(off), xb, mask_lo);
-        s1 += q4_k_superblock_dotprod(w1.add(off), xb, mask_lo);
-        s2 += q4_k_superblock_dotprod(w2.add(off), xb, mask_lo);
-        s3 += q4_k_superblock_dotprod(w3.add(off), xb, mask_lo);
+        let xp = xb.qs.as_ptr();
+        let xq = [
+            vld1q_s8(xp),
+            vld1q_s8(xp.add(16)),
+            vld1q_s8(xp.add(32)),
+            vld1q_s8(xp.add(48)),
+            vld1q_s8(xp.add(64)),
+            vld1q_s8(xp.add(80)),
+            vld1q_s8(xp.add(96)),
+            vld1q_s8(xp.add(112)),
+            vld1q_s8(xp.add(128)),
+            vld1q_s8(xp.add(144)),
+            vld1q_s8(xp.add(160)),
+            vld1q_s8(xp.add(176)),
+            vld1q_s8(xp.add(192)),
+            vld1q_s8(xp.add(208)),
+            vld1q_s8(xp.add(224)),
+            vld1q_s8(xp.add(240)),
+        ];
+
+        for r in 0..4 {
+            let blk = rows[r].add(off);
+            let d = f16_to_f32_fast((blk as *const u16).read_unaligned().to_le());
+            let dmin = f16_to_f32_fast((blk.add(2) as *const u16).read_unaligned().to_le());
+            let (sc, mn) = unpack_q4_k_scales_mins(blk.add(4));
+            bacc[r] -= (xb.scale * dmin) * dot8_u8_i16(&mn, &xb.bsums) as f32;
+
+            let qs = blk.add(16);
+            let mut acc_i32 = vdupq_n_s32(0);
+            for c in 0..4 {
+                let qptr = qs.add(c * 32);
+                let q_a = vld1q_u8(qptr);
+                let q_b = vld1q_u8(qptr.add(16));
+                let lo0 = vreinterpretq_s8_u8(vandq_u8(q_a, mask_lo));
+                let lo1 = vreinterpretq_s8_u8(vandq_u8(q_b, mask_lo));
+                let hi0 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q_a));
+                let hi1 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q_b));
+
+                let dot0 = dot32_i8_vec_dotprod(lo0, lo1, xq[4 * c], xq[4 * c + 1]);
+                let dot1 = dot32_i8_vec_dotprod(hi0, hi1, xq[4 * c + 2], xq[4 * c + 3]);
+                acc_i32 = vmlaq_n_s32(acc_i32, dot0, sc[2 * c] as i32);
+                acc_i32 = vmlaq_n_s32(acc_i32, dot1, sc[2 * c + 1] as i32);
+            }
+            facc[r] = vfmaq_f32(facc[r], vdupq_n_f32(xb.scale * d), vcvtq_f32_s32(acc_i32));
+        }
     }
-    [s0, s1, s2, s3]
+    [
+        vaddvq_f32(facc[0]) + bacc[0],
+        vaddvq_f32(facc[1]) + bacc[1],
+        vaddvq_f32(facc[2]) + bacc[2],
+        vaddvq_f32(facc[3]) + bacc[3],
+    ]
 }
 
-/// Baseline NEON 4-row GEMV: `BlockQ8KAct` against GGML `Q4_K`.
+/// NEON `dotprod` 4-row × 4-token tiled prefill GEMM: unpacks each `Q4_K` super-block once for 4 tokens.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+pub unsafe fn gemm_4x4_ggml_q4_k_q8_k_dotprod(
+    x_rows: [&[BlockQ8KAct]; 4],
+    w_rows: [*const u8; 4],
+) -> [[f32; 4]; 4] {
+    let mask_lo = vdupq_n_u8(0x0F);
+    let nb = x_rows[0].len();
+    let mut facc = [[vdupq_n_f32(0.0); 4]; 4];
+    let mut bacc = [[0.0f32; 4]; 4];
+
+    for b in 0..nb {
+        let off = b * 144;
+        let xbs = [&x_rows[0][b], &x_rows[1][b], &x_rows[2][b], &x_rows[3][b]];
+
+        for r in 0..4 {
+            let blk = w_rows[r].add(off);
+            let d = f16_to_f32_fast((blk as *const u16).read_unaligned().to_le());
+            let dmin = f16_to_f32_fast((blk.add(2) as *const u16).read_unaligned().to_le());
+            let (sc, mn) = unpack_q4_k_scales_mins(blk.add(4));
+            for t in 0..4 {
+                bacc[t][r] -= (xbs[t].scale * dmin) * dot8_u8_i16(&mn, &xbs[t].bsums) as f32;
+            }
+
+            let qs = blk.add(16);
+            let mut acc_i32 = [vdupq_n_s32(0); 4];
+            for c in 0..4 {
+                let qptr = qs.add(c * 32);
+                let q_a = vld1q_u8(qptr);
+                let q_b = vld1q_u8(qptr.add(16));
+                let lo0 = vreinterpretq_s8_u8(vandq_u8(q_a, mask_lo));
+                let lo1 = vreinterpretq_s8_u8(vandq_u8(q_b, mask_lo));
+                let hi0 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q_a));
+                let hi1 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q_b));
+                let sc0 = sc[2 * c] as i32;
+                let sc1 = sc[2 * c + 1] as i32;
+                let x_off = c * 64;
+                for t in 0..4 {
+                    let xc = xbs[t].qs.as_ptr().add(x_off);
+                    let dot0 = dot32_i8_vec_dotprod(lo0, lo1, vld1q_s8(xc), vld1q_s8(xc.add(16)));
+                    let dot1 =
+                        dot32_i8_vec_dotprod(hi0, hi1, vld1q_s8(xc.add(32)), vld1q_s8(xc.add(48)));
+                    acc_i32[t] = vmlaq_n_s32(acc_i32[t], dot0, sc0);
+                    acc_i32[t] = vmlaq_n_s32(acc_i32[t], dot1, sc1);
+                }
+            }
+            for t in 0..4 {
+                facc[t][r] = vfmaq_f32(
+                    facc[t][r],
+                    vdupq_n_f32(xbs[t].scale * d),
+                    vcvtq_f32_s32(acc_i32[t]),
+                );
+            }
+        }
+    }
+
+    let mut out = [[0.0f32; 4]; 4];
+    for t in 0..4 {
+        for r in 0..4 {
+            out[t][r] = vaddvq_f32(facc[t][r]) + bacc[t][r];
+        }
+    }
+    out
+}
+
+/// Baseline NEON 4-row GEMV: `BlockQ8KAct` against GGML `Q4_K` with deferred horizontal reduction.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn gemv_4rows_ggml_q4_k_q8_k_neon(
     x: &[BlockQ8KAct],
@@ -515,24 +853,22 @@ pub unsafe fn gemv_4rows_ggml_q4_k_q8_k_neon(
     w3: *const u8,
 ) -> [f32; 4] {
     let mask_lo = vdupq_n_u8(0x0F);
-    let mut s = [0.0f32; 4];
     let rows = [w0, w1, w2, w3];
+    let mut facc = [vdupq_n_f32(0.0); 4];
+    let mut bacc = [0.0f32; 4];
     for (b, xb) in x.iter().enumerate() {
         let off = b * 144;
         let xp = xb.qs.as_ptr();
         for (ri, &wptr) in rows.iter().enumerate() {
             let blk = wptr.add(off);
-            let d = f16_to_f32_fast(u16::from_le_bytes([*blk, *blk.add(1)]));
-            let dmin = f16_to_f32_fast(u16::from_le_bytes([*blk.add(2), *blk.add(3)]));
-            let scales = std::slice::from_raw_parts(blk.add(4), 12);
+            let d = f16_to_f32_fast((blk as *const u16).read_unaligned().to_le());
+            let dmin = f16_to_f32_fast((blk.add(2) as *const u16).read_unaligned().to_le());
+            let (sc, mn) = unpack_q4_k_scales_mins(blk.add(4));
+            bacc[ri] -= (xb.scale * dmin) * dot8_u8_i16(&mn, &xb.bsums) as f32;
+
             let qs = blk.add(16);
-            let mut sum_pos = 0i32;
-            let mut sum_min = 0i32;
+            let mut acc_i32 = vdupq_n_s32(0);
             for c in 0..4 {
-                let (sc0, m0) = ggml_k4_scale_min(2 * c, scales);
-                let (sc1, m1) = ggml_k4_scale_min(2 * c + 1, scales);
-                sum_min +=
-                    m0 as i32 * xb.bsums[2 * c] as i32 + m1 as i32 * xb.bsums[2 * c + 1] as i32;
                 let qptr = qs.add(c * 32);
                 let q_a = vld1q_u8(qptr);
                 let q_b = vld1q_u8(qptr.add(16));
@@ -541,14 +877,21 @@ pub unsafe fn gemv_4rows_ggml_q4_k_q8_k_neon(
                 let hi0 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q_a));
                 let hi1 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q_b));
                 let xc = xp.add(c * 64);
-                let dot0 = dot32_i8_neon_base(lo0, lo1, vld1q_s8(xc), vld1q_s8(xc.add(16)));
-                let dot1 = dot32_i8_neon_base(hi0, hi1, vld1q_s8(xc.add(32)), vld1q_s8(xc.add(48)));
-                sum_pos += sc0 as i32 * dot0 + sc1 as i32 * dot1;
+                let dot0 = dot32_i8_vec_neon_base(lo0, lo1, vld1q_s8(xc), vld1q_s8(xc.add(16)));
+                let dot1 =
+                    dot32_i8_vec_neon_base(hi0, hi1, vld1q_s8(xc.add(32)), vld1q_s8(xc.add(48)));
+                acc_i32 = vmlaq_n_s32(acc_i32, dot0, sc[2 * c] as i32);
+                acc_i32 = vmlaq_n_s32(acc_i32, dot1, sc[2 * c + 1] as i32);
             }
-            s[ri] += xb.scale * (d * sum_pos as f32 - dmin * sum_min as f32);
+            facc[ri] = vfmaq_f32(facc[ri], vdupq_n_f32(xb.scale * d), vcvtq_f32_s32(acc_i32));
         }
     }
-    s
+    [
+        vaddvq_f32(facc[0]) + bacc[0],
+        vaddvq_f32(facc[1]) + bacc[1],
+        vaddvq_f32(facc[2]) + bacc[2],
+        vaddvq_f32(facc[3]) + bacc[3],
+    ]
 }
 
 /// NEON fused `dst[i] += scale * src[i]`.
@@ -589,10 +932,35 @@ mod tests {
             .map(|i| (((i * 13) % 256) as f32 - 128.0) * 0.015)
             .collect();
 
+        // Activation quantizer parity
         let mut xq8 = vec![BlockQ8_0Act::default(); 8];
         quantize_activations_q8_0(&x, &mut xq8);
+        let mut xq8_neon = vec![BlockQ8_0Act::default(); 8];
+        unsafe { quantize_activations_q8_0_neon(&x, &mut xq8_neon) };
+        for (a, b) in xq8.iter().zip(xq8_neon.iter()) {
+            assert!((a.scale - b.scale).abs() < 1e-6);
+            let mut sum = 0i32;
+            for i in 0..32 {
+                assert!((a.qs[i] as i32 - b.qs[i] as i32).abs() <= 1);
+                sum += b.qs[i] as i32;
+            }
+            assert_eq!(b.sum_q, sum);
+        }
+
         let mut xqk = vec![BlockQ8KAct::default(); 1];
         quantize_activations_q8_k(&x, &mut xqk);
+        let mut xqk_neon = vec![BlockQ8KAct::default(); 1];
+        unsafe { quantize_activations_q8_k_neon(&x, &mut xqk_neon) };
+        assert!((xqk[0].scale - xqk_neon[0].scale).abs() < 1e-6);
+        for sb in 0..8 {
+            let mut sum = 0i32;
+            for i in 0..32 {
+                let idx = sb * 32 + i;
+                assert!((xqk[0].qs[idx] as i32 - xqk_neon[0].qs[idx] as i32).abs() <= 1);
+                sum += xqk_neon[0].qs[idx] as i32;
+            }
+            assert_eq!(xqk_neon[0].bsums[sb] as i32, sum);
+        }
 
         // .muse Q8_0
         let mut q8 = vec![0u8; DType::Q8_0.row_bytes(256)];
@@ -611,6 +979,10 @@ mod tests {
         if has_dotprod {
             let v_dp = unsafe { dot_q8_0_q8_0_dotprod::<false>(&xq8, &q8) };
             assert!((ref_q8 - v_dp).abs() < 1e-4, "q8 dp: {ref_q8} vs {v_dp}");
+            let m_dp = unsafe {
+                gemm_4x4_q8_0_q8_0_dotprod::<false>([&xq8, &xq8, &xq8, &xq8], [q8.as_ptr(); 4])
+            };
+            assert!((ref_q8 - m_dp[3][2]).abs() < 1e-4);
         }
 
         // .muse Q4_0
@@ -630,6 +1002,10 @@ mod tests {
         if has_dotprod {
             let v4_dp = unsafe { dot_q4_0_q8_0_dotprod::<false>(&xq8, &q4) };
             assert!((ref_q4 - v4_dp).abs() < 1e-4, "q4 dp: {ref_q4} vs {v4_dp}");
+            let m4_dp = unsafe {
+                gemm_4x4_q4_0_q8_0_dotprod::<false>([&xq8, &xq8, &xq8, &xq8], [q4.as_ptr(); 4])
+            };
+            assert!((ref_q4 - m4_dp[2][1]).abs() < 1e-4);
         }
 
         // GGML Q4_K
@@ -652,10 +1028,30 @@ mod tests {
                 q4k.as_ptr(),
             )[0]
         };
-        assert!((ref_4k - v4k_base).abs() < 1e-3, "q4k base: {ref_4k} vs {v4k_base}");
+        assert!(
+            (ref_4k - v4k_base).abs() <= 1e-5 * ref_4k.abs().max(1.0),
+            "q4k base: {ref_4k} vs {v4k_base}"
+        );
         if has_dotprod {
             let v4k_dp = unsafe { dot_ggml_q4_k_q8_k_dotprod(&xqk, &q4k) };
-            assert!((ref_4k - v4k_dp).abs() < 1e-3, "q4k dp: {ref_4k} vs {v4k_dp}");
+            assert!(
+                (ref_4k - v4k_dp).abs() <= 1e-5 * ref_4k.abs().max(1.0),
+                "q4k dp: {ref_4k} vs {v4k_dp}"
+            );
+            let g4k_dp = unsafe {
+                gemv_4rows_ggml_q4_k_q8_k_dotprod(
+                    &xqk,
+                    q4k.as_ptr(),
+                    q4k.as_ptr(),
+                    q4k.as_ptr(),
+                    q4k.as_ptr(),
+                )
+            };
+            assert!((ref_4k - g4k_dp[2]).abs() <= 1e-5 * ref_4k.abs().max(1.0));
+            let m4k_dp = unsafe {
+                gemm_4x4_ggml_q4_k_q8_k_dotprod([&xqk, &xqk, &xqk, &xqk], [q4k.as_ptr(); 4])
+            };
+            assert!((ref_4k - m4k_dp[1][3]).abs() <= 1e-5 * ref_4k.abs().max(1.0));
         }
 
         // BF16 NEON vs scalar
