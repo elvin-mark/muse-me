@@ -1,8 +1,12 @@
 //! Safe Rust wrapper around the optional CUDA C++ kernel library (`--features cuda`).
 //!
-//! Supports both standalone GEMM calls (for vision tower / fallback) and a full
-//! GPU-resident decoder pipeline with VRAM-budgeted layer pre-upload, persistent
-//! GPU KV cache, and zero intermediate host transfers or synchronization barriers.
+//! Features:
+//! - Dedicated non-blocking CUDA stream & pinned host staging buffers (`cudaHostAlloc`)
+//! - Device-side `BlockQ8_1` + `__shared__`-cached `__dp4a` 2-row-per-warp quantized decode GEMV
+//! - Fused producer (`rmsnorm_q8_1`, `sigmoid_gate_q8_1`, `swiglu_q8_1`), multi-output
+//!   (`Q+K+V+Gate`, `MLP gate+up`), and `QK-norm + FP32 RoPE + KV-store` kernels
+//! - Per-session CUDA Graph capture & single-launch replay for decode (`seq_len == 1`)
+//! - Automatic VRAM-budgeted layer pre-upload (`cudaMemGetInfo`) with clean CPU tail fallback
 
 use crate::config::{TextConfig, TextLayerType};
 use crate::error::{Error, Result};
@@ -14,6 +18,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 #[cfg(feature = "cuda")]
+const Q8_1_BLOCK_BYTES: usize = 40;
+
+#[cfg(feature = "cuda")]
 mod ffi {
     use std::ffi::c_void;
 
@@ -22,10 +29,20 @@ mod ffi {
         pub fn muse_cuda_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
         pub fn muse_cuda_malloc(bytes: usize) -> *mut c_void;
         pub fn muse_cuda_free(ptr: *mut c_void);
+        pub fn muse_cuda_host_alloc(bytes: usize) -> *mut c_void;
+        pub fn muse_cuda_host_free(ptr: *mut c_void);
         pub fn muse_cuda_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn muse_cuda_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+        pub fn muse_cuda_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+        pub fn muse_cuda_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn muse_cuda_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn muse_cuda_sync() -> i32;
+
+        pub fn muse_cuda_graph_begin() -> i32;
+        pub fn muse_cuda_graph_end() -> *mut c_void;
+        pub fn muse_cuda_graph_launch(graph_exec: *mut c_void) -> i32;
+        pub fn muse_cuda_graph_destroy(graph_exec: *mut c_void);
+
         pub fn muse_cuda_gemm(
             d_out: *mut f32,
             d_x: *const f32,
@@ -34,6 +51,40 @@ mod ffi {
             d_bias: *const f32,
             m: i32,
             n: i32,
+            k: i32,
+        ) -> i32;
+        pub fn muse_cuda_gemv_q8_1(
+            d_out: *mut f32,
+            d_x_q8: *const c_void,
+            d_w: *const c_void,
+            w_dtype: u32,
+            n: i32,
+            k: i32,
+        ) -> i32;
+        pub fn muse_cuda_gemv_pair_q8_1(
+            d_out0: *mut f32,
+            d_out1: *mut f32,
+            d_x_q8: *const c_void,
+            d_w0: *const c_void,
+            d_w1: *const c_void,
+            w_dtype: u32,
+            n0: i32,
+            n1: i32,
+            k: i32,
+        ) -> i32;
+        pub fn muse_cuda_gemv_qkvg_q8_1(
+            d_q: *mut f32,
+            d_k: *mut f32,
+            d_v: *mut f32,
+            d_g: *mut f32,
+            d_x_q8: *const c_void,
+            d_wq: *const c_void,
+            d_wk: *const c_void,
+            d_wv: *const c_void,
+            d_wg: *const c_void,
+            w_dtype: u32,
+            n_q: i32,
+            n_kv: i32,
             k: i32,
         ) -> i32;
         pub fn muse_cuda_rmsnorm(
@@ -45,6 +96,15 @@ mod ffi {
             eps: f32,
             mode: i32,
             scale: f32,
+        ) -> i32;
+        pub fn muse_cuda_rmsnorm_q8_1(
+            d_out_f32: *mut f32,
+            d_out_q8: *mut c_void,
+            d_x: *const f32,
+            d_w: *const f32,
+            dim: i32,
+            eps: f32,
+            mode: i32,
         ) -> i32;
         pub fn muse_cuda_rmsnorm_add(
             d_residual: *mut f32,
@@ -63,6 +123,25 @@ mod ffi {
             start_pos: i32,
             theta: f32,
             interleaved: i32,
+        ) -> i32;
+        pub fn muse_cuda_qknorm_rope_kvstore_decode(
+            d_q: *mut f32,
+            d_k: *mut f32,
+            d_v: *const f32,
+            d_wq_norm: *const f32,
+            d_wk_norm: *const f32,
+            d_k_cache: *mut f32,
+            d_v_cache: *mut f32,
+            num_heads: i32,
+            num_kv_heads: i32,
+            head_dim: i32,
+            eps: f32,
+            qk_scale: f32,
+            d_pos: *const i32,
+            theta: f32,
+            interleaved: i32,
+            capacity: i32,
+            is_sliding: i32,
         ) -> i32;
         pub fn muse_cuda_kv_store(
             d_k_cache: *mut f32,
@@ -92,8 +171,36 @@ mod ffi {
             is_sliding: i32,
             scale: f32,
         ) -> i32;
+        pub fn muse_cuda_gqa_decode_dpos(
+            d_out: *mut f32,
+            d_q: *const f32,
+            d_k_cache: *const f32,
+            d_v_cache: *const f32,
+            num_heads: i32,
+            num_kv_heads: i32,
+            head_dim: i32,
+            d_pos: *const i32,
+            capacity: i32,
+            sliding_window: i32,
+            is_sliding: i32,
+            scale: f32,
+        ) -> i32;
         pub fn muse_cuda_swiglu(d_gate: *mut f32, d_up: *const f32, n: i32) -> i32;
+        pub fn muse_cuda_swiglu_q8_1(
+            d_out_f32: *mut f32,
+            d_out_q8: *mut c_void,
+            d_gate: *const f32,
+            d_up: *const f32,
+            n: i32,
+        ) -> i32;
         pub fn muse_cuda_sigmoid_gate(d_out: *mut f32, d_gate: *const f32, n: i32) -> i32;
+        pub fn muse_cuda_sigmoid_gate_q8_1(
+            d_out_f32: *mut f32,
+            d_out_q8: *mut c_void,
+            d_in: *const f32,
+            d_gate: *const f32,
+            n: i32,
+        ) -> i32;
         pub fn muse_cuda_logit_softcap(
             d_logits: *mut f32,
             n: i32,
@@ -138,11 +245,13 @@ impl CudaBuf {
         Self::from_bytes(bytes)
     }
 
-    pub fn ensure(&mut self, bytes: usize) -> Result<()> {
+    /// Grow buffer if needed; returns `true` when reallocated.
+    pub fn ensure(&mut self, bytes: usize) -> Result<bool> {
         if bytes > self.bytes {
             *self = Self::alloc(bytes)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub fn copy_from_host(&mut self, src: &[u8]) -> Result<()> {
@@ -202,6 +311,86 @@ impl Drop for CudaBuf {
     }
 }
 
+/// Safe RAII handle for page-locked (pinned) host staging memory.
+#[cfg(feature = "cuda")]
+struct PinnedBuf {
+    ptr: *mut std::ffi::c_void,
+    bytes: usize,
+}
+
+#[cfg(feature = "cuda")]
+unsafe impl Send for PinnedBuf {}
+
+#[cfg(feature = "cuda")]
+impl PinnedBuf {
+    fn alloc(bytes: usize) -> Result<Self> {
+        let cap = bytes.max(4);
+        let ptr = unsafe { ffi::muse_cuda_host_alloc(cap) };
+        if ptr.is_null() {
+            return Err(Error::Cuda(format!("cudaHostAlloc({cap}) failed")));
+        }
+        Ok(Self { ptr, bytes: cap })
+    }
+
+    fn ensure(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.bytes {
+            *self = Self::alloc(bytes)?;
+        }
+        Ok(())
+    }
+
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.ptr
+    }
+
+    fn as_f32_slice(&self, len: usize) -> &[f32] {
+        debug_assert!(len * std::mem::size_of::<f32>() <= self.bytes);
+        unsafe { std::slice::from_raw_parts(self.ptr as *const f32, len) }
+    }
+
+    fn as_f32_slice_mut(&mut self, len: usize) -> &mut [f32] {
+        debug_assert!(len * std::mem::size_of::<f32>() <= self.bytes);
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut f32, len) }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::muse_cuda_host_free(self.ptr) };
+        }
+    }
+}
+
+/// Safe RAII handle for an instantiated `cudaGraphExec_t`.
+#[cfg(feature = "cuda")]
+struct CudaGraphExec {
+    ptr: *mut std::ffi::c_void,
+}
+
+#[cfg(feature = "cuda")]
+unsafe impl Send for CudaGraphExec {}
+
+#[cfg(feature = "cuda")]
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { ffi::muse_cuda_graph_destroy(self.ptr) };
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[inline]
+fn is_q8_1_quantized(dtype: DType, k: usize) -> bool {
+    match dtype {
+        DType::Q8_0 | DType::Q4_0 | DType::GgmlQ8_0 | DType::GgmlQ4_0 => k.is_multiple_of(32),
+        DType::GgmlQ4K => k.is_multiple_of(256),
+        DType::F32 | DType::F16 | DType::BF16 => false,
+    }
+}
+
 /// GPU-resident weight matrix with its quantized/dense `DType`.
 #[cfg(feature = "cuda")]
 struct GpuWeight {
@@ -238,11 +427,13 @@ struct GpuDecoderLayer {
     w_md: GpuWeight,
 }
 
-/// Persistent GPU scratch buffers for zero-allocation GPU-resident decoder passes.
+/// Persistent GPU scratch buffers & pinned host staging for zero-allocation decoder passes.
 #[cfg(feature = "cuda")]
 struct GpuDecoderScratch {
     d_x: CudaBuf,
     d_norm_x: CudaBuf,
+    d_q8_act: CudaBuf,
+    d_pos: CudaBuf,
     d_q: CudaBuf,
     d_k: CudaBuf,
     d_v: CudaBuf,
@@ -253,6 +444,10 @@ struct GpuDecoderScratch {
     d_mlp_up: CudaBuf,
     d_mlp_down: CudaBuf,
     d_logits: CudaBuf,
+    h_x: PinnedBuf,
+    h_pos: PinnedBuf,
+    h_logits: PinnedBuf,
+    generation: u64,
 }
 
 #[cfg(feature = "cuda")]
@@ -261,6 +456,8 @@ impl GpuDecoderScratch {
         Ok(Self {
             d_x: CudaBuf::alloc(4)?,
             d_norm_x: CudaBuf::alloc(4)?,
+            d_q8_act: CudaBuf::alloc(Q8_1_BLOCK_BYTES)?,
+            d_pos: CudaBuf::alloc(4)?,
             d_q: CudaBuf::alloc(4)?,
             d_k: CudaBuf::alloc(4)?,
             d_v: CudaBuf::alloc(4)?,
@@ -271,6 +468,10 @@ impl GpuDecoderScratch {
             d_mlp_up: CudaBuf::alloc(4)?,
             d_mlp_down: CudaBuf::alloc(4)?,
             d_logits: CudaBuf::alloc(4)?,
+            h_x: PinnedBuf::alloc(4096)?,
+            h_pos: PinnedBuf::alloc(4)?,
+            h_logits: PinnedBuf::alloc(4096)?,
+            generation: 1,
         })
     }
 
@@ -280,18 +481,28 @@ impl GpuDecoderScratch {
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
-        self.d_x.ensure(seq_len * h * f32_b)?;
-        self.d_norm_x.ensure(seq_len * h * f32_b)?;
-        self.d_q.ensure(seq_len * q_dim * f32_b)?;
-        self.d_k.ensure(seq_len * kv_dim * f32_b)?;
-        self.d_v.ensure(seq_len * kv_dim * f32_b)?;
-        self.d_attn_gate.ensure(seq_len * q_dim * f32_b)?;
-        self.d_attn_out.ensure(seq_len * q_dim * f32_b)?;
-        self.d_proj_out.ensure(seq_len * h * f32_b)?;
-        self.d_mlp_gate.ensure(seq_len * inter * f32_b)?;
-        self.d_mlp_up.ensure(seq_len * inter * f32_b)?;
-        self.d_mlp_down.ensure(seq_len * h * f32_b)?;
-        self.d_logits.ensure(cfg.vocab_size * f32_b)?;
+        let max_q8_elems = h.max(q_dim).max(inter);
+        let q8_bytes = max_q8_elems.div_ceil(32) * Q8_1_BLOCK_BYTES;
+
+        let mut realloc = false;
+        realloc |= self.d_x.ensure(seq_len * h * f32_b)?;
+        realloc |= self.d_norm_x.ensure(seq_len * h * f32_b)?;
+        realloc |= self.d_q8_act.ensure(q8_bytes)?;
+        realloc |= self.d_q.ensure(seq_len * q_dim * f32_b)?;
+        realloc |= self.d_k.ensure(seq_len * kv_dim * f32_b)?;
+        realloc |= self.d_v.ensure(seq_len * kv_dim * f32_b)?;
+        realloc |= self.d_attn_gate.ensure(seq_len * q_dim * f32_b)?;
+        realloc |= self.d_attn_out.ensure(seq_len * q_dim * f32_b)?;
+        realloc |= self.d_proj_out.ensure(seq_len * h * f32_b)?;
+        realloc |= self.d_mlp_gate.ensure(seq_len * inter * f32_b)?;
+        realloc |= self.d_mlp_up.ensure(seq_len * inter * f32_b)?;
+        realloc |= self.d_mlp_down.ensure(seq_len * h * f32_b)?;
+        realloc |= self.d_logits.ensure(cfg.vocab_size * f32_b)?;
+        if realloc {
+            self.generation += 1;
+        }
+        self.h_x.ensure(seq_len * h * f32_b)?;
+        self.h_logits.ensure(cfg.vocab_size * f32_b)?;
         Ok(())
     }
 }
@@ -319,9 +530,10 @@ impl GpuLayerKv {
         })
     }
 
-    fn ensure_pos(&mut self, needed_len: usize, copy_prefix: usize) -> Result<()> {
+    /// Grow full-attention KV buffers if needed; returns `true` if device pointers changed.
+    fn ensure_pos(&mut self, needed_len: usize, copy_prefix: usize) -> Result<bool> {
         if self.is_sliding || needed_len <= self.capacity {
-            return Ok(());
+            return Ok(false);
         }
         let new_cap = needed_len.next_power_of_two().max(self.capacity * 2);
         let new_bytes = new_cap * self.kv_dim * std::mem::size_of::<f32>();
@@ -331,21 +543,26 @@ impl GpuLayerKv {
         if copy_bytes > 0 {
             let rc1 = unsafe { ffi::muse_cuda_d2d(new_k.as_ptr(), self.k.as_ptr(), copy_bytes) };
             let rc2 = unsafe { ffi::muse_cuda_d2d(new_v.as_ptr(), self.v.as_ptr(), copy_bytes) };
-            if rc1 != 0 || rc2 != 0 {
+            let sync = unsafe { ffi::muse_cuda_sync() };
+            if rc1 != 0 || rc2 != 0 || sync != 0 {
                 return Err(Error::Cuda("cudaMemcpy D2D growing GPU KV cache failed".into()));
             }
         }
         self.k = new_k;
         self.v = new_v;
         self.capacity = new_cap;
-        Ok(())
+        Ok(true)
     }
 }
 
-/// Per-session GPU KV cache handle (opaque on non-CUDA builds).
+/// Per-session GPU KV cache & cached decode CUDA Graph handle (opaque on non-CUDA builds).
 pub struct GpuKvCache {
     #[cfg(feature = "cuda")]
     layers: Vec<GpuLayerKv>,
+    #[cfg(feature = "cuda")]
+    decode_graph: Option<CudaGraphExec>,
+    #[cfg(feature = "cuda")]
+    captured_scratch_gen: u64,
 }
 
 impl GpuKvCache {
@@ -367,7 +584,11 @@ impl GpuKvCache {
                 }
             }
         }
-        Ok(Self { layers })
+        Ok(Self {
+            layers,
+            decode_graph: None,
+            captured_scratch_gen: 0,
+        })
     }
 
     #[cfg(not(feature = "cuda"))]
@@ -422,7 +643,7 @@ struct CudaState {
     decoder: Option<GpuDecoderPlan>,
 }
 
-/// CUDA GPU compute context with VRAM-resident decoder execution & weight caching.
+/// CUDA GPU compute context with VRAM-resident decoder execution, `__dp4a` GEMV, and CUDA Graphs.
 pub struct CudaBackend {
     pub device_id: usize,
     #[cfg(feature = "cuda")]
@@ -489,7 +710,6 @@ impl CudaBackend {
             return Err(Error::Cuda("cudaMemGetInfo failed".into()));
         }
 
-        // Reserve headroom for KV cache, activation scratch, and CUDA runtime overhead.
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let est_kv = cfg.num_hidden_layers * cfg.sliding_window.min(2048) * kv_dim * 8;
         let est_scratch = (cfg.hidden_size * 4
@@ -497,7 +717,7 @@ impl CudaBackend {
             + cfg.intermediate_size * 2
             + cfg.vocab_size)
             * 4
-            * 4; // room for moderate prefill batch
+            * 4;
         let reserve = (est_kv + est_scratch + 128 * 1024 * 1024).min(total_bytes / 4);
         let mut budget = free_bytes.saturating_sub(reserve);
 
@@ -549,7 +769,6 @@ impl CudaBackend {
             }
         }
 
-        // Upload final_norm + lm_head only when all decoder layers fit in VRAM.
         let mut gpu_final_norm = None;
         let mut gpu_lm_head = None;
         if gpu_layers.len() == layers.len()
@@ -588,7 +807,11 @@ impl CudaBackend {
     }
 
     /// Run all VRAM-resident decoder layers (and optionally final norm + LM head + softcap)
-    /// asynchronously on GPU with a single H2D input copy and a single D2H output copy.
+    /// asynchronously on GPU.
+    ///
+    /// - For decode (`seq_len == 1`), uses fused `BlockQ8_1` + `__dp4a` kernels and captures/replays
+    ///   a per-session CUDA Graph (single host launch per token).
+    /// - For prefill (`seq_len > 1`), uses register-tiled `BM = 4` GEMM on the dedicated stream.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     pub fn forward_decoder(
@@ -608,6 +831,100 @@ impl CudaBackend {
 
         let n_gpu = plan.layers.len();
         let h = cfg.hidden_size;
+        let full_gpu_lm =
+            n_gpu == cfg.num_hidden_layers && plan.final_norm.is_some() && plan.lm_head.is_some();
+
+        // Ensure scratch & KV buffers BEFORE any graph capture or kernel launch.
+        plan.scratch.ensure(cfg, seq_len)?;
+        let mut kv_reallocated = false;
+        for kv_l in gpu_kv.layers.iter_mut().take(n_gpu) {
+            kv_reallocated |= kv_l.ensure_pos(start_pos + seq_len, start_pos)?;
+        }
+        if kv_reallocated || gpu_kv.captured_scratch_gen != plan.scratch.generation {
+            gpu_kv.decode_graph = None;
+        }
+
+        if seq_len == 1 {
+            // Capture decode CUDA Graph once on an idle stream (re-captures only if KV/scratch grew).
+            if gpu_kv.decode_graph.is_none() {
+                let _ = unsafe { ffi::muse_cuda_sync() };
+                let begin_rc = unsafe { ffi::muse_cuda_graph_begin() };
+                if begin_rc == 0 {
+                    let enqueue_res = enqueue_decode_step(cfg, plan, gpu_kv, full_gpu_lm);
+                    let exec_ptr = unsafe { ffi::muse_cuda_graph_end() };
+                    enqueue_res?;
+                    if !exec_ptr.is_null() {
+                        gpu_kv.decode_graph = Some(CudaGraphExec { ptr: exec_ptr });
+                        gpu_kv.captured_scratch_gen = plan.scratch.generation;
+                    }
+                }
+            }
+
+            // Async pinned H2D for hidden state `[h]` + device-side position `d_pos`.
+            let x_bytes = h * std::mem::size_of::<f32>();
+            plan.scratch.h_x.as_f32_slice_mut(h).copy_from_slice(&host_x[..h]);
+            unsafe {
+                *(plan.scratch.h_pos.as_ptr() as *mut i32) = start_pos as i32;
+                if ffi::muse_cuda_h2d_async(
+                    plan.scratch.d_x.as_ptr(),
+                    plan.scratch.h_x.as_ptr(),
+                    x_bytes,
+                ) != 0
+                    || ffi::muse_cuda_h2d_async(
+                        plan.scratch.d_pos.as_ptr(),
+                        plan.scratch.h_pos.as_ptr(),
+                        std::mem::size_of::<i32>(),
+                    ) != 0
+                {
+                    return Err(Error::Cuda("async H2D copy failed".into()));
+                }
+            }
+
+            if let Some(ref graph) = gpu_kv.decode_graph {
+                let rc = unsafe { ffi::muse_cuda_graph_launch(graph.ptr) };
+                if rc != 0 {
+                    return Err(Error::Cuda("cudaGraphLaunch failed".into()));
+                }
+            } else {
+                // Fallback if capture was unavailable on this driver/environment.
+                enqueue_decode_step(cfg, plan, gpu_kv, full_gpu_lm)?;
+            }
+
+            // Single pinned async D2H + stream sync.
+            if full_gpu_lm {
+                let l_bytes = cfg.vocab_size * std::mem::size_of::<f32>();
+                unsafe {
+                    if ffi::muse_cuda_d2h_async(
+                        plan.scratch.h_logits.as_ptr(),
+                        plan.scratch.d_logits.as_ptr(),
+                        l_bytes,
+                    ) != 0
+                        || ffi::muse_cuda_sync() != 0
+                    {
+                        return Err(Error::Cuda("async D2H logits / sync failed".into()));
+                    }
+                }
+                out_logits[..cfg.vocab_size]
+                    .copy_from_slice(plan.scratch.h_logits.as_f32_slice(cfg.vocab_size));
+                return Ok(GpuForwardOutcome::Complete);
+            } else {
+                unsafe {
+                    if ffi::muse_cuda_d2h_async(
+                        plan.scratch.h_x.as_ptr(),
+                        plan.scratch.d_x.as_ptr(),
+                        x_bytes,
+                    ) != 0
+                        || ffi::muse_cuda_sync() != 0
+                    {
+                        return Err(Error::Cuda("async D2H hidden / sync failed".into()));
+                    }
+                }
+                host_x[..h].copy_from_slice(plan.scratch.h_x.as_f32_slice(h));
+                return Ok(GpuForwardOutcome::ContinueOnCpuFromLayer(n_gpu));
+            }
+        }
+
+        // Prefill path (`seq_len > 1`): single H2D, async stream execution, single D2H.
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
@@ -615,391 +932,300 @@ impl CudaBackend {
         let norm_mode = if cfg.norms_precentered { 1 } else { 2 };
         let interleaved = if cfg.rope_interleaved { 1 } else { 0 };
 
-        plan.scratch.ensure(cfg, seq_len)?;
-
-        // Single H2D transfer for input hidden states `[seq_len, h]`.
         plan.scratch.d_x.copy_f32_from_host(&host_x[..seq_len * h])?;
 
-        let check = |rc: i32, name: &str| -> Result<()> {
-            if rc != 0 {
-                Err(Error::Cuda(format!("{name} failed")))
-            } else {
-                Ok(())
-            }
-        };
-
         for (l, gl) in plan.layers.iter().enumerate() {
-            let kv_l = &mut gpu_kv.layers[l];
-            kv_l.ensure_pos(start_pos + seq_len, start_pos)?;
+            let kv_l = &gpu_kv.layers[l];
             let is_sliding = if kv_l.is_sliding { 1 } else { 0 };
-
             unsafe {
-                // 1. Pre-attention RMSNorm
-                check(
-                    ffi::muse_cuda_rmsnorm(
-                        plan.scratch.d_norm_x.as_f32_ptr(),
-                        plan.scratch.d_x.as_f32_ptr(),
-                        gl.input_ln.as_f32_ptr(),
-                        seq_len as i32,
-                        h as i32,
-                        cfg.rms_norm_eps,
-                        norm_mode,
-                        1.0,
-                    ),
-                    "muse_cuda_rmsnorm(input_ln)",
-                )?;
+                ffi::muse_cuda_rmsnorm(
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    plan.scratch.d_x.as_f32_ptr(),
+                    gl.input_ln.as_f32_ptr(),
+                    seq_len as i32,
+                    h as i32,
+                    cfg.rms_norm_eps,
+                    norm_mode,
+                    1.0,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_q.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    gl.wq.buf.as_ptr(),
+                    gl.wq.dtype as u32,
+                    std::ptr::null(),
+                    seq_len as i32,
+                    q_dim as i32,
+                    h as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_k.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    gl.wk.buf.as_ptr(),
+                    gl.wk.dtype as u32,
+                    std::ptr::null(),
+                    seq_len as i32,
+                    kv_dim as i32,
+                    h as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_v.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    gl.wv.buf.as_ptr(),
+                    gl.wv.dtype as u32,
+                    std::ptr::null(),
+                    seq_len as i32,
+                    kv_dim as i32,
+                    h as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_attn_gate.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    gl.wg.buf.as_ptr(),
+                    gl.wg.dtype as u32,
+                    std::ptr::null(),
+                    seq_len as i32,
+                    q_dim as i32,
+                    h as i32,
+                );
 
-                // 2. Q, K, V, Gate projections
-                check(
-                    ffi::muse_cuda_gemm(
-                        plan.scratch.d_q.as_f32_ptr(),
-                        plan.scratch.d_norm_x.as_f32_ptr(),
-                        gl.wq.buf.as_ptr(),
-                        gl.wq.dtype as u32,
-                        std::ptr::null(),
-                        seq_len as i32,
-                        q_dim as i32,
-                        h as i32,
-                    ),
-                    "muse_cuda_gemm(q_proj)",
-                )?;
-                check(
-                    ffi::muse_cuda_gemm(
-                        plan.scratch.d_k.as_f32_ptr(),
-                        plan.scratch.d_norm_x.as_f32_ptr(),
-                        gl.wk.buf.as_ptr(),
-                        gl.wk.dtype as u32,
-                        std::ptr::null(),
-                        seq_len as i32,
-                        kv_dim as i32,
-                        h as i32,
-                    ),
-                    "muse_cuda_gemm(k_proj)",
-                )?;
-                check(
-                    ffi::muse_cuda_gemm(
-                        plan.scratch.d_v.as_f32_ptr(),
-                        plan.scratch.d_norm_x.as_f32_ptr(),
-                        gl.wv.buf.as_ptr(),
-                        gl.wv.dtype as u32,
-                        std::ptr::null(),
-                        seq_len as i32,
-                        kv_dim as i32,
-                        h as i32,
-                    ),
-                    "muse_cuda_gemm(v_proj)",
-                )?;
-                check(
-                    ffi::muse_cuda_gemm(
-                        plan.scratch.d_attn_gate.as_f32_ptr(),
-                        plan.scratch.d_norm_x.as_f32_ptr(),
-                        gl.wg.buf.as_ptr(),
-                        gl.wg.dtype as u32,
-                        std::ptr::null(),
-                        seq_len as i32,
-                        q_dim as i32,
-                        h as i32,
-                    ),
-                    "muse_cuda_gemm(attn_gate)",
-                )?;
-
-                // 3. QK-Norm
                 if let Some(ref wqn) = gl.q_norm {
-                    check(
-                        ffi::muse_cuda_rmsnorm(
-                            plan.scratch.d_q.as_f32_ptr(),
-                            plan.scratch.d_q.as_f32_ptr(),
-                            wqn.as_f32_ptr(),
-                            (seq_len * cfg.num_attention_heads) as i32,
-                            cfg.head_dim as i32,
-                            cfg.rms_norm_eps,
-                            1,
-                            1.0,
-                        ),
-                        "muse_cuda_rmsnorm(q_norm)",
-                    )?;
+                    ffi::muse_cuda_rmsnorm(
+                        plan.scratch.d_q.as_f32_ptr(),
+                        plan.scratch.d_q.as_f32_ptr(),
+                        wqn.as_f32_ptr(),
+                        (seq_len * cfg.num_attention_heads) as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_norm_eps,
+                        1,
+                        1.0,
+                    );
                 } else {
-                    check(
-                        ffi::muse_cuda_rmsnorm(
-                            plan.scratch.d_q.as_f32_ptr(),
-                            plan.scratch.d_q.as_f32_ptr(),
-                            std::ptr::null(),
-                            (seq_len * cfg.num_attention_heads) as i32,
-                            cfg.head_dim as i32,
-                            cfg.rms_norm_eps,
-                            0,
-                            cfg.qk_scale_factor,
-                        ),
-                        "muse_cuda_rmsnorm(q_noscale)",
-                    )?;
+                    ffi::muse_cuda_rmsnorm(
+                        plan.scratch.d_q.as_f32_ptr(),
+                        plan.scratch.d_q.as_f32_ptr(),
+                        std::ptr::null(),
+                        (seq_len * cfg.num_attention_heads) as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_norm_eps,
+                        0,
+                        cfg.qk_scale_factor,
+                    );
                 }
 
                 if let Some(ref wkn) = gl.k_norm {
-                    check(
-                        ffi::muse_cuda_rmsnorm(
-                            plan.scratch.d_k.as_f32_ptr(),
-                            plan.scratch.d_k.as_f32_ptr(),
-                            wkn.as_f32_ptr(),
-                            (seq_len * cfg.num_key_value_heads) as i32,
-                            cfg.head_dim as i32,
-                            cfg.rms_norm_eps,
-                            1,
-                            1.0,
-                        ),
-                        "muse_cuda_rmsnorm(k_norm)",
-                    )?;
+                    ffi::muse_cuda_rmsnorm(
+                        plan.scratch.d_k.as_f32_ptr(),
+                        plan.scratch.d_k.as_f32_ptr(),
+                        wkn.as_f32_ptr(),
+                        (seq_len * cfg.num_key_value_heads) as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_norm_eps,
+                        1,
+                        1.0,
+                    );
                 } else {
-                    check(
-                        ffi::muse_cuda_rmsnorm(
-                            plan.scratch.d_k.as_f32_ptr(),
-                            plan.scratch.d_k.as_f32_ptr(),
-                            std::ptr::null(),
-                            (seq_len * cfg.num_key_value_heads) as i32,
-                            cfg.head_dim as i32,
-                            cfg.rms_norm_eps,
-                            0,
-                            1.0,
-                        ),
-                        "muse_cuda_rmsnorm(k_noscale)",
-                    )?;
+                    ffi::muse_cuda_rmsnorm(
+                        plan.scratch.d_k.as_f32_ptr(),
+                        plan.scratch.d_k.as_f32_ptr(),
+                        std::ptr::null(),
+                        (seq_len * cfg.num_key_value_heads) as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_norm_eps,
+                        0,
+                        1.0,
+                    );
                 }
 
-                // 4. Optional RoPE
                 let theta = cfg.layer_rope_theta[l];
                 if theta > 0.0 {
-                    check(
-                        ffi::muse_cuda_rope(
-                            plan.scratch.d_q.as_f32_ptr(),
-                            seq_len as i32,
-                            cfg.num_attention_heads as i32,
-                            cfg.head_dim as i32,
-                            start_pos as i32,
-                            theta,
-                            interleaved,
-                        ),
-                        "muse_cuda_rope(q)",
-                    )?;
-                    check(
-                        ffi::muse_cuda_rope(
-                            plan.scratch.d_k.as_f32_ptr(),
-                            seq_len as i32,
-                            cfg.num_key_value_heads as i32,
-                            cfg.head_dim as i32,
-                            start_pos as i32,
-                            theta,
-                            interleaved,
-                        ),
-                        "muse_cuda_rope(k)",
-                    )?;
-                }
-
-                // 5. Causal GQA attention (reads `< start_pos` from cache, `>= start_pos` from d_k/d_v)
-                check(
-                    ffi::muse_cuda_gqa_causal(
-                        plan.scratch.d_attn_out.as_f32_ptr(),
+                    ffi::muse_cuda_rope(
                         plan.scratch.d_q.as_f32_ptr(),
-                        plan.scratch.d_k.as_f32_ptr(),
-                        plan.scratch.d_v.as_f32_ptr(),
-                        kv_l.k.as_f32_ptr(),
-                        kv_l.v.as_f32_ptr(),
                         seq_len as i32,
                         cfg.num_attention_heads as i32,
+                        cfg.head_dim as i32,
+                        start_pos as i32,
+                        theta,
+                        interleaved,
+                    );
+                    ffi::muse_cuda_rope(
+                        plan.scratch.d_k.as_f32_ptr(),
+                        seq_len as i32,
                         cfg.num_key_value_heads as i32,
                         cfg.head_dim as i32,
                         start_pos as i32,
-                        kv_l.capacity as i32,
-                        cfg.sliding_window as i32,
-                        is_sliding,
-                        attn_scale,
-                    ),
-                    "muse_cuda_gqa_causal",
-                )?;
+                        theta,
+                        interleaved,
+                    );
+                }
 
-                // 6. Store new K/V batch into GPU KV cache
-                check(
-                    ffi::muse_cuda_kv_store(
-                        kv_l.k.as_f32_ptr(),
-                        kv_l.v.as_f32_ptr(),
-                        plan.scratch.d_k.as_f32_ptr(),
-                        plan.scratch.d_v.as_f32_ptr(),
-                        seq_len as i32,
-                        kv_dim as i32,
-                        start_pos as i32,
-                        kv_l.capacity as i32,
-                        is_sliding,
-                    ),
-                    "muse_cuda_kv_store",
-                )?;
+                ffi::muse_cuda_gqa_causal(
+                    plan.scratch.d_attn_out.as_f32_ptr(),
+                    plan.scratch.d_q.as_f32_ptr(),
+                    plan.scratch.d_k.as_f32_ptr(),
+                    plan.scratch.d_v.as_f32_ptr(),
+                    kv_l.k.as_f32_ptr(),
+                    kv_l.v.as_f32_ptr(),
+                    seq_len as i32,
+                    cfg.num_attention_heads as i32,
+                    cfg.num_key_value_heads as i32,
+                    cfg.head_dim as i32,
+                    start_pos as i32,
+                    kv_l.capacity as i32,
+                    cfg.sliding_window as i32,
+                    is_sliding,
+                    attn_scale,
+                );
+                ffi::muse_cuda_kv_store(
+                    kv_l.k.as_f32_ptr(),
+                    kv_l.v.as_f32_ptr(),
+                    plan.scratch.d_k.as_f32_ptr(),
+                    plan.scratch.d_v.as_f32_ptr(),
+                    seq_len as i32,
+                    kv_dim as i32,
+                    start_pos as i32,
+                    kv_l.capacity as i32,
+                    is_sliding,
+                );
+                ffi::muse_cuda_sigmoid_gate(
+                    plan.scratch.d_attn_out.as_f32_ptr(),
+                    plan.scratch.d_attn_gate.as_f32_ptr(),
+                    (seq_len * q_dim) as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_proj_out.as_f32_ptr(),
+                    plan.scratch.d_attn_out.as_f32_ptr(),
+                    gl.wo.buf.as_ptr(),
+                    gl.wo.dtype as u32,
+                    std::ptr::null(),
+                    seq_len as i32,
+                    h as i32,
+                    q_dim as i32,
+                );
+                ffi::muse_cuda_rmsnorm_add(
+                    plan.scratch.d_x.as_f32_ptr(),
+                    plan.scratch.d_proj_out.as_f32_ptr(),
+                    gl.post_attn_ln.as_f32_ptr(),
+                    seq_len as i32,
+                    h as i32,
+                    cfg.post_norm_eps,
+                    norm_mode,
+                );
+                ffi::muse_cuda_rmsnorm(
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    plan.scratch.d_x.as_f32_ptr(),
+                    gl.pre_ffn_ln.as_f32_ptr(),
+                    seq_len as i32,
+                    h as i32,
+                    cfg.rms_norm_eps,
+                    norm_mode,
+                    1.0,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_mlp_gate.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    gl.w_mg.buf.as_ptr(),
+                    gl.w_mg.dtype as u32,
+                    std::ptr::null(),
+                    seq_len as i32,
+                    inter as i32,
+                    h as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_mlp_up.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    gl.w_mu.buf.as_ptr(),
+                    gl.w_mu.dtype as u32,
+                    std::ptr::null(),
+                    seq_len as i32,
+                    inter as i32,
+                    h as i32,
+                );
+                ffi::muse_cuda_swiglu(
+                    plan.scratch.d_mlp_gate.as_f32_ptr(),
+                    plan.scratch.d_mlp_up.as_f32_ptr(),
+                    (seq_len * inter) as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_mlp_down.as_f32_ptr(),
+                    plan.scratch.d_mlp_gate.as_f32_ptr(),
+                    gl.w_md.buf.as_ptr(),
+                    gl.w_md.dtype as u32,
+                    std::ptr::null(),
+                    seq_len as i32,
+                    h as i32,
+                    inter as i32,
+                );
+                ffi::muse_cuda_rmsnorm_add(
+                    plan.scratch.d_x.as_f32_ptr(),
+                    plan.scratch.d_mlp_down.as_f32_ptr(),
+                    gl.post_ffn_ln.as_f32_ptr(),
+                    seq_len as i32,
+                    h as i32,
+                    cfg.post_norm_eps,
+                    norm_mode,
+                );
+            }
+        }
 
-                // 7. Sigmoid output gate
-                check(
-                    ffi::muse_cuda_sigmoid_gate(
-                        plan.scratch.d_attn_out.as_f32_ptr(),
-                        plan.scratch.d_attn_gate.as_f32_ptr(),
-                        (seq_len * q_dim) as i32,
-                    ),
-                    "muse_cuda_sigmoid_gate",
-                )?;
-
-                // 8. Output projection
-                check(
-                    ffi::muse_cuda_gemm(
-                        plan.scratch.d_proj_out.as_f32_ptr(),
-                        plan.scratch.d_attn_out.as_f32_ptr(),
-                        gl.wo.buf.as_ptr(),
-                        gl.wo.dtype as u32,
-                        std::ptr::null(),
-                        seq_len as i32,
-                        h as i32,
-                        q_dim as i32,
-                    ),
-                    "muse_cuda_gemm(o_proj)",
-                )?;
-
-                // 9. Fused Post-attention RMSNorm + residual add
-                check(
-                    ffi::muse_cuda_rmsnorm_add(
-                        plan.scratch.d_x.as_f32_ptr(),
-                        plan.scratch.d_proj_out.as_f32_ptr(),
-                        gl.post_attn_ln.as_f32_ptr(),
-                        seq_len as i32,
-                        h as i32,
-                        cfg.post_norm_eps,
-                        norm_mode,
-                    ),
-                    "muse_cuda_rmsnorm_add(post_attn)",
-                )?;
-
-                // 10. Pre-FFN RMSNorm
-                check(
-                    ffi::muse_cuda_rmsnorm(
-                        plan.scratch.d_norm_x.as_f32_ptr(),
-                        plan.scratch.d_x.as_f32_ptr(),
-                        gl.pre_ffn_ln.as_f32_ptr(),
-                        seq_len as i32,
+        if full_gpu_lm {
+            let final_norm = plan.final_norm.as_ref().unwrap();
+            let lm_head = plan.lm_head.as_ref().unwrap();
+            unsafe {
+                let last_x = plan.scratch.d_x.as_f32_ptr().add((seq_len - 1) * h);
+                if is_q8_1_quantized(lm_head.dtype, h) {
+                    ffi::muse_cuda_rmsnorm_q8_1(
+                        std::ptr::null_mut(),
+                        plan.scratch.d_q8_act.as_ptr(),
+                        last_x,
+                        final_norm.as_f32_ptr(),
                         h as i32,
                         cfg.rms_norm_eps,
-                        norm_mode,
+                        1,
+                    );
+                    ffi::muse_cuda_gemv_q8_1(
+                        plan.scratch.d_logits.as_f32_ptr(),
+                        plan.scratch.d_q8_act.as_ptr(),
+                        lm_head.buf.as_ptr(),
+                        lm_head.dtype as u32,
+                        cfg.vocab_size as i32,
+                        h as i32,
+                    );
+                } else {
+                    ffi::muse_cuda_rmsnorm(
+                        plan.scratch.d_norm_x.as_f32_ptr(),
+                        last_x,
+                        final_norm.as_f32_ptr(),
+                        1,
+                        h as i32,
+                        cfg.rms_norm_eps,
+                        1,
                         1.0,
-                    ),
-                    "muse_cuda_rmsnorm(pre_ffn)",
-                )?;
-
-                // 11. SwiGLU MLP
-                check(
+                    );
                     ffi::muse_cuda_gemm(
-                        plan.scratch.d_mlp_gate.as_f32_ptr(),
+                        plan.scratch.d_logits.as_f32_ptr(),
                         plan.scratch.d_norm_x.as_f32_ptr(),
-                        gl.w_mg.buf.as_ptr(),
-                        gl.w_mg.dtype as u32,
+                        lm_head.buf.as_ptr(),
+                        lm_head.dtype as u32,
                         std::ptr::null(),
-                        seq_len as i32,
-                        inter as i32,
+                        1,
+                        cfg.vocab_size as i32,
                         h as i32,
-                    ),
-                    "muse_cuda_gemm(mlp_gate)",
-                )?;
-                check(
-                    ffi::muse_cuda_gemm(
-                        plan.scratch.d_mlp_up.as_f32_ptr(),
-                        plan.scratch.d_norm_x.as_f32_ptr(),
-                        gl.w_mu.buf.as_ptr(),
-                        gl.w_mu.dtype as u32,
-                        std::ptr::null(),
-                        seq_len as i32,
-                        inter as i32,
-                        h as i32,
-                    ),
-                    "muse_cuda_gemm(mlp_up)",
-                )?;
-                check(
-                    ffi::muse_cuda_swiglu(
-                        plan.scratch.d_mlp_gate.as_f32_ptr(),
-                        plan.scratch.d_mlp_up.as_f32_ptr(),
-                        (seq_len * inter) as i32,
-                    ),
-                    "muse_cuda_swiglu",
-                )?;
-                check(
-                    ffi::muse_cuda_gemm(
-                        plan.scratch.d_mlp_down.as_f32_ptr(),
-                        plan.scratch.d_mlp_gate.as_f32_ptr(),
-                        gl.w_md.buf.as_ptr(),
-                        gl.w_md.dtype as u32,
-                        std::ptr::null(),
-                        seq_len as i32,
-                        h as i32,
-                        inter as i32,
-                    ),
-                    "muse_cuda_gemm(mlp_down)",
-                )?;
-
-                // 12. Fused Post-FFN RMSNorm + residual add
-                check(
-                    ffi::muse_cuda_rmsnorm_add(
-                        plan.scratch.d_x.as_f32_ptr(),
-                        plan.scratch.d_mlp_down.as_f32_ptr(),
-                        gl.post_ffn_ln.as_f32_ptr(),
-                        seq_len as i32,
-                        h as i32,
-                        cfg.post_norm_eps,
-                        norm_mode,
-                    ),
-                    "muse_cuda_rmsnorm_add(post_ffn)",
-                )?;
-            }
-        }
-
-        // If all layers + LM head are GPU-resident, finish entirely on GPU and D2H logits once.
-        if n_gpu == cfg.num_hidden_layers {
-            if let (Some(ref final_norm), Some(ref lm_head)) = (&plan.final_norm, &plan.lm_head) {
-                unsafe {
-                    let last_x = plan.scratch.d_x.as_f32_ptr().add((seq_len - 1) * h);
-                    check(
-                        ffi::muse_cuda_rmsnorm(
-                            plan.scratch.d_norm_x.as_f32_ptr(),
-                            last_x,
-                            final_norm.as_f32_ptr(),
-                            1,
-                            h as i32,
-                            cfg.rms_norm_eps,
-                            1,
-                            1.0,
-                        ),
-                        "muse_cuda_rmsnorm(final)",
-                    )?;
-                    check(
-                        ffi::muse_cuda_gemm(
-                            plan.scratch.d_logits.as_f32_ptr(),
-                            plan.scratch.d_norm_x.as_f32_ptr(),
-                            lm_head.buf.as_ptr(),
-                            lm_head.dtype as u32,
-                            std::ptr::null(),
-                            1,
-                            cfg.vocab_size as i32,
-                            h as i32,
-                        ),
-                        "muse_cuda_gemm(lm_head)",
-                    )?;
-                    check(
-                        ffi::muse_cuda_logit_softcap(
-                            plan.scratch.d_logits.as_f32_ptr(),
-                            cfg.vocab_size as i32,
-                            cfg.output_multiplier,
-                            cfg.final_logit_softcapping,
-                        ),
-                        "muse_cuda_logit_softcap",
-                    )?;
+                    );
                 }
-                // Single D2H copy (implicitly synchronizes the stream).
-                plan.scratch
-                    .d_logits
-                    .copy_f32_to_host(&mut out_logits[..cfg.vocab_size])?;
-                return Ok(GpuForwardOutcome::Complete);
+                ffi::muse_cuda_logit_softcap(
+                    plan.scratch.d_logits.as_f32_ptr(),
+                    cfg.vocab_size as i32,
+                    cfg.output_multiplier,
+                    cfg.final_logit_softcapping,
+                );
             }
+            plan.scratch
+                .d_logits
+                .copy_f32_to_host(&mut out_logits[..cfg.vocab_size])?;
+            return Ok(GpuForwardOutcome::Complete);
         }
 
-        // Partial offload: copy hidden states back once and let CPU finish remaining layers/LM head.
         plan.scratch
             .d_x
             .copy_f32_to_host(&mut host_x[..seq_len * h])?;
@@ -1021,7 +1247,6 @@ impl CudaBackend {
     }
 
     /// Execute standalone `out[m, n] = x[m, k] * W[n, k]^T + bias[n]` on CUDA (e.g., vision tower).
-    /// Never wipes cached VRAM weights on OOM; streams transiently and syncs before freeing.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     pub fn gemm(
@@ -1066,7 +1291,6 @@ impl CudaBackend {
                     ptr
                 }
                 Err(_) => {
-                    // VRAM tight: do not evict cached weights; attempt transient upload only.
                     let buf = CudaBuf::from_bytes(w.data)?;
                     let ptr = buf.as_ptr();
                     temp_w = Some(buf);
@@ -1077,8 +1301,8 @@ impl CudaBackend {
 
         let rc = unsafe {
             ffi::muse_cuda_gemm(
-                st.d_out.as_ptr() as *mut f32,
-                st.d_x.as_ptr() as *const f32,
+                st.d_out.as_f32_ptr(),
+                st.d_x.as_f32_ptr(),
                 d_w_ptr,
                 w.dtype as u32,
                 d_bias_ptr,
@@ -1087,15 +1311,10 @@ impl CudaBackend {
                 k as i32,
             )
         };
-        if rc != 0 {
-            let _ = unsafe { ffi::muse_cuda_sync() };
-            drop(temp_w);
-            return Err(Error::Cuda("muse_cuda_gemm kernel launch failed".into()));
-        }
         let sync_rc = unsafe { ffi::muse_cuda_sync() };
         drop(temp_w);
-        if sync_rc != 0 {
-            return Err(Error::Cuda("cudaDeviceSynchronize failed".into()));
+        if rc != 0 || sync_rc != 0 {
+            return Err(Error::Cuda("muse_cuda_gemm execution failed".into()));
         }
 
         let out_bytes =
@@ -1118,4 +1337,380 @@ impl CudaBackend {
     ) -> Result<()> {
         Err(Error::Cuda("CUDA feature not enabled".into()))
     }
+}
+
+/// Enqueue the entire fused `seq_len == 1` decode step (12 kernels/layer + final LM head).
+/// All position-dependent ops read `*d_pos` so the sequence is 100% CUDA Graph capturable.
+#[cfg(feature = "cuda")]
+fn enqueue_decode_step(
+    cfg: &TextConfig,
+    plan: &GpuDecoderPlan,
+    gpu_kv: &GpuKvCache,
+    full_gpu_lm: bool,
+) -> Result<()> {
+    let h = cfg.hidden_size;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let inter = cfg.intermediate_size;
+    let attn_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
+    let norm_mode = if cfg.norms_precentered { 1 } else { 2 };
+    let interleaved = if cfg.rope_interleaved { 1 } else { 0 };
+    let d_pos = plan.scratch.d_pos.as_ptr() as *const i32;
+
+    for (l, gl) in plan.layers.iter().enumerate() {
+        let kv_l = &gpu_kv.layers[l];
+        let is_sliding = if kv_l.is_sliding { 1 } else { 0 };
+        let q_q8 = is_q8_1_quantized(gl.wq.dtype, h);
+        let k_q8 = is_q8_1_quantized(gl.wk.dtype, h);
+        let v_q8 = is_q8_1_quantized(gl.wv.dtype, h);
+        let g_q8 = is_q8_1_quantized(gl.wg.dtype, h);
+        let any_attn_q8 = q_q8 || k_q8 || v_q8 || g_q8;
+        let any_attn_f32 = !(q_q8 && k_q8 && v_q8 && g_q8);
+        let fused_qkvg = q_q8
+            && gl.wq.dtype == gl.wk.dtype
+            && gl.wq.dtype == gl.wv.dtype
+            && gl.wq.dtype == gl.wg.dtype;
+
+        unsafe {
+            // 1. Pre-attention RMSNorm (+ fused BlockQ8_1 quantization)
+            if any_attn_q8 {
+                let out_f32 = if any_attn_f32 {
+                    plan.scratch.d_norm_x.as_f32_ptr()
+                } else {
+                    std::ptr::null_mut()
+                };
+                ffi::muse_cuda_rmsnorm_q8_1(
+                    out_f32,
+                    plan.scratch.d_q8_act.as_ptr(),
+                    plan.scratch.d_x.as_f32_ptr(),
+                    gl.input_ln.as_f32_ptr(),
+                    h as i32,
+                    cfg.rms_norm_eps,
+                    norm_mode,
+                );
+            } else {
+                ffi::muse_cuda_rmsnorm(
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    plan.scratch.d_x.as_f32_ptr(),
+                    gl.input_ln.as_f32_ptr(),
+                    1,
+                    h as i32,
+                    cfg.rms_norm_eps,
+                    norm_mode,
+                    1.0,
+                );
+            }
+
+            // 2. Q, K, V, Gate projections (1 fused launch when all 4 share quantized dtype)
+            if fused_qkvg {
+                ffi::muse_cuda_gemv_qkvg_q8_1(
+                    plan.scratch.d_q.as_f32_ptr(),
+                    plan.scratch.d_k.as_f32_ptr(),
+                    plan.scratch.d_v.as_f32_ptr(),
+                    plan.scratch.d_attn_gate.as_f32_ptr(),
+                    plan.scratch.d_q8_act.as_ptr(),
+                    gl.wq.buf.as_ptr(),
+                    gl.wk.buf.as_ptr(),
+                    gl.wv.buf.as_ptr(),
+                    gl.wg.buf.as_ptr(),
+                    gl.wq.dtype as u32,
+                    q_dim as i32,
+                    kv_dim as i32,
+                    h as i32,
+                );
+            } else {
+                for (out_buf, w, n_out, use_q8) in [
+                    (&plan.scratch.d_q, &gl.wq, q_dim, q_q8),
+                    (&plan.scratch.d_k, &gl.wk, kv_dim, k_q8),
+                    (&plan.scratch.d_v, &gl.wv, kv_dim, v_q8),
+                    (&plan.scratch.d_attn_gate, &gl.wg, q_dim, g_q8),
+                ] {
+                    if use_q8 {
+                        ffi::muse_cuda_gemv_q8_1(
+                            out_buf.as_f32_ptr(),
+                            plan.scratch.d_q8_act.as_ptr(),
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            n_out as i32,
+                            h as i32,
+                        );
+                    } else {
+                        ffi::muse_cuda_gemm(
+                            out_buf.as_f32_ptr(),
+                            plan.scratch.d_norm_x.as_f32_ptr(),
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            std::ptr::null(),
+                            1,
+                            n_out as i32,
+                            h as i32,
+                        );
+                    }
+                }
+            }
+
+            // 3+4+5. Fused QK-Norm + FP32 RoPE + KV-cache store (5 kernels -> 1 launch)
+            let wqn_ptr = gl
+                .q_norm
+                .as_ref()
+                .map_or(std::ptr::null(), |b| b.as_f32_ptr() as *const f32);
+            let wkn_ptr = gl
+                .k_norm
+                .as_ref()
+                .map_or(std::ptr::null(), |b| b.as_f32_ptr() as *const f32);
+            ffi::muse_cuda_qknorm_rope_kvstore_decode(
+                plan.scratch.d_q.as_f32_ptr(),
+                plan.scratch.d_k.as_f32_ptr(),
+                plan.scratch.d_v.as_f32_ptr(),
+                wqn_ptr,
+                wkn_ptr,
+                kv_l.k.as_f32_ptr(),
+                kv_l.v.as_f32_ptr(),
+                cfg.num_attention_heads as i32,
+                cfg.num_key_value_heads as i32,
+                cfg.head_dim as i32,
+                cfg.rms_norm_eps,
+                cfg.qk_scale_factor,
+                d_pos,
+                cfg.layer_rope_theta[l],
+                interleaved,
+                kv_l.capacity as i32,
+                is_sliding,
+            );
+
+            // 6. Causal GQA decode reading `*d_pos`
+            ffi::muse_cuda_gqa_decode_dpos(
+                plan.scratch.d_attn_out.as_f32_ptr(),
+                plan.scratch.d_q.as_f32_ptr(),
+                kv_l.k.as_f32_ptr(),
+                kv_l.v.as_f32_ptr(),
+                cfg.num_attention_heads as i32,
+                cfg.num_key_value_heads as i32,
+                cfg.head_dim as i32,
+                d_pos,
+                kv_l.capacity as i32,
+                cfg.sliding_window as i32,
+                is_sliding,
+                attn_scale,
+            );
+
+            // 7+8. Sigmoid output gate (+ fused Q8_1) & Output projection
+            if is_q8_1_quantized(gl.wo.dtype, q_dim) {
+                ffi::muse_cuda_sigmoid_gate_q8_1(
+                    std::ptr::null_mut(),
+                    plan.scratch.d_q8_act.as_ptr(),
+                    plan.scratch.d_attn_out.as_f32_ptr(),
+                    plan.scratch.d_attn_gate.as_f32_ptr(),
+                    q_dim as i32,
+                );
+                ffi::muse_cuda_gemv_q8_1(
+                    plan.scratch.d_proj_out.as_f32_ptr(),
+                    plan.scratch.d_q8_act.as_ptr(),
+                    gl.wo.buf.as_ptr(),
+                    gl.wo.dtype as u32,
+                    h as i32,
+                    q_dim as i32,
+                );
+            } else {
+                ffi::muse_cuda_sigmoid_gate(
+                    plan.scratch.d_attn_out.as_f32_ptr(),
+                    plan.scratch.d_attn_gate.as_f32_ptr(),
+                    q_dim as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_proj_out.as_f32_ptr(),
+                    plan.scratch.d_attn_out.as_f32_ptr(),
+                    gl.wo.buf.as_ptr(),
+                    gl.wo.dtype as u32,
+                    std::ptr::null(),
+                    1,
+                    h as i32,
+                    q_dim as i32,
+                );
+            }
+
+            // 9. Fused Post-attention RMSNorm + residual add
+            ffi::muse_cuda_rmsnorm_add(
+                plan.scratch.d_x.as_f32_ptr(),
+                plan.scratch.d_proj_out.as_f32_ptr(),
+                gl.post_attn_ln.as_f32_ptr(),
+                1,
+                h as i32,
+                cfg.post_norm_eps,
+                norm_mode,
+            );
+
+            // 10+11a. Pre-FFN RMSNorm (+ fused Q8_1) & MLP Gate + Up projections
+            let mg_q8 = is_q8_1_quantized(gl.w_mg.dtype, h);
+            let mu_q8 = is_q8_1_quantized(gl.w_mu.dtype, h);
+            if mg_q8 || mu_q8 {
+                let out_f32 = if mg_q8 && mu_q8 {
+                    std::ptr::null_mut()
+                } else {
+                    plan.scratch.d_norm_x.as_f32_ptr()
+                };
+                ffi::muse_cuda_rmsnorm_q8_1(
+                    out_f32,
+                    plan.scratch.d_q8_act.as_ptr(),
+                    plan.scratch.d_x.as_f32_ptr(),
+                    gl.pre_ffn_ln.as_f32_ptr(),
+                    h as i32,
+                    cfg.rms_norm_eps,
+                    norm_mode,
+                );
+            } else {
+                ffi::muse_cuda_rmsnorm(
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    plan.scratch.d_x.as_f32_ptr(),
+                    gl.pre_ffn_ln.as_f32_ptr(),
+                    1,
+                    h as i32,
+                    cfg.rms_norm_eps,
+                    norm_mode,
+                    1.0,
+                );
+            }
+
+            if mg_q8 && gl.w_mg.dtype == gl.w_mu.dtype {
+                ffi::muse_cuda_gemv_pair_q8_1(
+                    plan.scratch.d_mlp_gate.as_f32_ptr(),
+                    plan.scratch.d_mlp_up.as_f32_ptr(),
+                    plan.scratch.d_q8_act.as_ptr(),
+                    gl.w_mg.buf.as_ptr(),
+                    gl.w_mu.buf.as_ptr(),
+                    gl.w_mg.dtype as u32,
+                    inter as i32,
+                    inter as i32,
+                    h as i32,
+                );
+            } else {
+                for (out_buf, w, use_q8) in [
+                    (&plan.scratch.d_mlp_gate, &gl.w_mg, mg_q8),
+                    (&plan.scratch.d_mlp_up, &gl.w_mu, mu_q8),
+                ] {
+                    if use_q8 {
+                        ffi::muse_cuda_gemv_q8_1(
+                            out_buf.as_f32_ptr(),
+                            plan.scratch.d_q8_act.as_ptr(),
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            inter as i32,
+                            h as i32,
+                        );
+                    } else {
+                        ffi::muse_cuda_gemm(
+                            out_buf.as_f32_ptr(),
+                            plan.scratch.d_norm_x.as_f32_ptr(),
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            std::ptr::null(),
+                            1,
+                            inter as i32,
+                            h as i32,
+                        );
+                    }
+                }
+            }
+
+            // 11b. SwiGLU (+ fused Q8_1) & MLP Down projection
+            if is_q8_1_quantized(gl.w_md.dtype, inter) {
+                ffi::muse_cuda_swiglu_q8_1(
+                    std::ptr::null_mut(),
+                    plan.scratch.d_q8_act.as_ptr(),
+                    plan.scratch.d_mlp_gate.as_f32_ptr(),
+                    plan.scratch.d_mlp_up.as_f32_ptr(),
+                    inter as i32,
+                );
+                ffi::muse_cuda_gemv_q8_1(
+                    plan.scratch.d_mlp_down.as_f32_ptr(),
+                    plan.scratch.d_q8_act.as_ptr(),
+                    gl.w_md.buf.as_ptr(),
+                    gl.w_md.dtype as u32,
+                    h as i32,
+                    inter as i32,
+                );
+            } else {
+                ffi::muse_cuda_swiglu(
+                    plan.scratch.d_mlp_gate.as_f32_ptr(),
+                    plan.scratch.d_mlp_up.as_f32_ptr(),
+                    inter as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_mlp_down.as_f32_ptr(),
+                    plan.scratch.d_mlp_gate.as_f32_ptr(),
+                    gl.w_md.buf.as_ptr(),
+                    gl.w_md.dtype as u32,
+                    std::ptr::null(),
+                    1,
+                    h as i32,
+                    inter as i32,
+                );
+            }
+
+            // 12. Fused Post-FFN RMSNorm + residual add
+            ffi::muse_cuda_rmsnorm_add(
+                plan.scratch.d_x.as_f32_ptr(),
+                plan.scratch.d_mlp_down.as_f32_ptr(),
+                gl.post_ffn_ln.as_f32_ptr(),
+                1,
+                h as i32,
+                cfg.post_norm_eps,
+                norm_mode,
+            );
+        }
+    }
+
+    if full_gpu_lm {
+        let final_norm = plan.final_norm.as_ref().unwrap();
+        let lm_head = plan.lm_head.as_ref().unwrap();
+        unsafe {
+            if is_q8_1_quantized(lm_head.dtype, h) {
+                ffi::muse_cuda_rmsnorm_q8_1(
+                    std::ptr::null_mut(),
+                    plan.scratch.d_q8_act.as_ptr(),
+                    plan.scratch.d_x.as_f32_ptr(),
+                    final_norm.as_f32_ptr(),
+                    h as i32,
+                    cfg.rms_norm_eps,
+                    1,
+                );
+                ffi::muse_cuda_gemv_q8_1(
+                    plan.scratch.d_logits.as_f32_ptr(),
+                    plan.scratch.d_q8_act.as_ptr(),
+                    lm_head.buf.as_ptr(),
+                    lm_head.dtype as u32,
+                    cfg.vocab_size as i32,
+                    h as i32,
+                );
+            } else {
+                ffi::muse_cuda_rmsnorm(
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    plan.scratch.d_x.as_f32_ptr(),
+                    final_norm.as_f32_ptr(),
+                    1,
+                    h as i32,
+                    cfg.rms_norm_eps,
+                    1,
+                    1.0,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_logits.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    lm_head.buf.as_ptr(),
+                    lm_head.dtype as u32,
+                    std::ptr::null(),
+                    1,
+                    cfg.vocab_size as i32,
+                    h as i32,
+                );
+            }
+            ffi::muse_cuda_logit_softcap(
+                plan.scratch.d_logits.as_f32_ptr(),
+                cfg.vocab_size as i32,
+                cfg.output_multiplier,
+                cfg.final_logit_softcapping,
+            );
+        }
+    }
+    Ok(())
 }

@@ -15,14 +15,16 @@
 
 Compiled conditionally with `--features cuda` via `build.rs` (`nvcc -O3 --use_fast_math -std=c++17`), auto-detecting local GPU compute capability via `nvidia-smi` or emitting a portable multi-arch fatbin (`sm_75`, `sm_80`, `sm_86`, `sm_89`, PTX):
 
-- **Templated Coalesced Vectorized GEMV & Multi-Token Prefill GEMM**:
-  - Compile-time specialized per `DType` (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `GGML Q8_0`, `GGML Q4_0`, `GGML Q4_K`) with zero inner-loop dtype branching.
-  - **`Q4_K`**: 32 lanes read `qs[128]` as 32× `uint32_t` in a single coalesced 128-byte cache-line transaction, unpacking 8 nibbles per lane against two `float4` activation loads.
-  - **Multi-warp split-K** (`4` warps/row) automatically engages for small-`N` projections (`n <= 512`, such as `k_proj`/`v_proj`) to saturate SMs across GPUs of any size.
-  - **Prefill (`m > 1`)** processes `BM = 4` tokens per thread simultaneously in registers, reusing every unpacked weight 4×.
-- **Full GPU-Resident Decoder Forward Pass**:
-  - Keeps activations, 1D norm weights, and per-session hybrid sliding-window/full `GpuKvCache` resident in VRAM.
-  - Executes `rmsnorm`, `gemm`, NeoX & interleaved `rope`, multi-warp FlashDecoding-style `gqa_causal`, `kv_store`, `sigmoid_gate`, `swiglu`, fused `rmsnorm_add`, and `logit_softcap` asynchronously on GPU — reducing host transfers from 417 sync round-trips/token down to **1 H2D + 1 D2H per token**.
+- **`BlockQ8_1` + `__shared__`-Cached `__dp4a` 2-Row-Per-Warp Decode GEMV**:
+  - Device-side `BlockQ8_1` (`40B / 32 elems`, FP32 `d` & `s` + 8B-aligned `qs[32]`) is cooperatively loaded once per threadblock into `__shared__` memory (eliminating L2 activation bandwidth) and processed 2 rows per warp via `__dp4a` across `Q4_K` (`uint4` header + `uint2` 64-bit coalesced weight loads, zero `I2F` on weights), `GGML Q4_0`, `Q4_0`, `GGML Q8_0`, and `Q8_0`.
+  - Dense weights (`F32`, `F16`, `BF16`) use exact FP32-activation vectorized GEMV with split-K for small-`N` projections; prefill (`m > 1`) uses `BM = 4` register-tiled GEMM reusing every unpacked weight 4×.
+- **Fused Decode Kernels (12 launches/layer)**:
+  - `rmsnorm_q8_1`, `sigmoid_gate_q8_1`, and `swiglu_q8_1` fuse elementwise math + warp-level `BlockQ8_1` quantization in a single pass.
+  - Multi-output `gemv_qkvg_q8_1` (`Q+K+V+Gate`) and `gemv_pair_q8_1` (`MLP gate+up`) share one `__shared__` `BlockQ8_1` load across projections when quantized dtypes match.
+  - Fused `qknorm_rope_kvstore_decode` combines Q-norm, K-norm, FP32 `powf`/`__sincosf` NeoX/interleaved RoPE, and KV-cache write in a single kernel reading `*d_pos`.
+- **CUDA Graph Capture & Replay on Non-Blocking Stream + Pinned I/O**:
+  - Executes on a dedicated non-blocking `cudaStream_t` with `cudaHostAlloc` pinned staging buffers.
+  - Captures the entire VRAM-resident decode step (`seq_len == 1`) into a per-session `cudaGraphExec_t` (re-capturing transparently if a full-attention KV cache grows), collapsing 600+ per-token kernel launches into **1 `cudaGraphLaunch()`** with async `d_x`/`d_pos` H2D and single `d_logits` D2H.
 - **Automatic VRAM-Budgeted Layer Placement**:
   - Queries `cudaMemGetInfo` at load time, pre-uploads whole decoder layers (`0..n_gpu_layers`) and `lm_head` within free VRAM headroom, and falls back cleanly to the CPU backend for any tail layers that exceed VRAM without evicting cached GPU weights.
 

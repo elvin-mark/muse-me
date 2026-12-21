@@ -30,15 +30,15 @@ The engine MUST implement the full Muse-Glimmer perception pipeline: `smart_resi
 ### Requirement: High-Performance CPU and CUDA Compute Backends
 The engine MUST abstract compute kernels behind a backend interface providing:
 1. A CPU backend with runtime SIMD dispatch (`AVX-512 VNNI`, `AVX2+FMA+F16C`, `NEON`/`NEON+dotprod`, scalar fallback), a low-latency hybrid spin-wait persistent thread pool, multi-row unrolled integer-SIMD quantized GEMV (`Q8_0`/`Q8_K` activation blocks) and tiled prefill GEMM, parallelized attention/activation kernels, precomputed RoPE tables, `madvise`-hinted memory mapping, and bounded KV caching for sliding-window layers.
-2. A CUDA backend behind `--features cuda` with templated, coalesced vectorized `.cu` kernels for all dense and quantized weight formats, full GPU-resident decoder execution (norms, QK-norm, NeoX/interleaved RoPE, GPU-resident hybrid KV cache, causal GQA prefill/decode, sigmoid gating, SwiGLU, fused residual norms, logit softcap), automatic VRAM-budgeted layer offloading without cache thrashing, and portable multi-architecture `nvcc` builds.
+2. A CUDA backend behind `--features cuda` with templated, coalesced vectorized `.cu` kernels for all dense and quantized weight formats—including device-side `Q8_1` activation quantization, `__shared__`-cached `__dp4a` multi-row quantized decode GEMV, fused producer/multi-output/QK-norm+RoPE+KV-store kernels, CUDA Graph capture/replay on a dedicated non-blocking stream with device-side position updates and pinned host staging, automatic VRAM-budgeted layer offloading without cache thrashing, and portable multi-architecture `nvcc` builds.
 
 #### Scenario: CPU SIMD dispatch and CUDA feature gating
 - **WHEN** built with default features on a CPU-only machine
 - **THEN** it compiles cleanly with zero GPU toolchain dependencies and automatically dispatches to the fastest available CPU SIMD instruction set; when built with `--features cuda`, it compiles the CUDA kernels via `nvcc` and exposes `--device cuda`.
 
-#### Scenario: Full GPU-resident execution and VRAM-bounded hybrid fallback
-- **WHEN** the engine runs on any supported CUDA GPU (Turing `sm_75` through Hopper `sm_90+`)
-- **THEN** all layers that fit within available VRAM remain permanently resident and execute asynchronously on GPU with a single H2D input transfer and a single D2H logits transfer per step (zero per-GEMM synchronization), and any layers exceeding VRAM fall back cleanly to CPU without evicting cached GPU weights.
+#### Scenario: Full GPU-resident execution with CUDA Graph replay and `__dp4a` GEMV
+- **WHEN** the engine executes autoregressive decode (`seq_len == 1`) on any supported CUDA GPU (Turing `sm_75` through Hopper `sm_90+`)
+- **THEN** quantized projections use fused `Q8_1` + `__dp4a` shared-memory kernels, the full VRAM-resident decode step is captured into a per-session CUDA Graph replayed with a single host launch per token (re-capturing transparently if a full-attention KV cache grows), any layers exceeding VRAM fall back cleanly to CPU without evicting cached GPU weights, and outputs match official HuggingFace `transformers` dequantized references with `cos_sim > 0.995` and exact argmax parity.
 
 #### Scenario: Quantized integer-SIMD CPU execution across x86_64 and aarch64
 - **WHEN** the engine executes quantized (`Q8_0`, `Q4_0`, `GgmlQ8_0`, `GgmlQ4_0`, `GgmlQ4K`) prefill and decode on x86_64 or aarch64 CPUs
