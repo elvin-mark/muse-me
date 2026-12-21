@@ -9,6 +9,7 @@ use std::path::Path;
 
 use crate::config::MuseGlimmerConfig;
 use crate::error::{Error, Result};
+use crate::kernels::cuda::GpuKvCache;
 use crate::kernels::{Backend, Device};
 use crate::model::decoder::{DecoderScratch, TextDecoder};
 use crate::model::kv_cache::KvCache;
@@ -30,14 +31,25 @@ pub struct MuseGlimmerModel {
 /// Per-session mutable state (KV cache + scratch workspace).
 pub struct InferenceSession {
     pub kv: KvCache,
+    pub gpu_kv: Option<GpuKvCache>,
     pub scratch: DecoderScratch,
     pub logits: Vec<f32>,
 }
 
 impl InferenceSession {
     pub fn new(model: &MuseGlimmerModel, initial_full_cap: usize) -> Self {
+        let gpu_kv = model
+            .backend
+            .cuda
+            .as_ref()
+            .and_then(|c| c.decoder_offload_summary())
+            .filter(|(n_gpu, _, _)| *n_gpu > 0)
+            .and_then(|(n_gpu, _, _)| {
+                GpuKvCache::new(&model.config.text, n_gpu, initial_full_cap).ok()
+            });
         Self {
             kv: KvCache::new(&model.config.text, initial_full_cap),
+            gpu_kv,
             scratch: DecoderScratch::new(),
             logits: vec![0.0f32; model.config.text.vocab_size],
         }
@@ -73,6 +85,7 @@ impl MuseGlimmerModel {
 
         let backend = Backend::new(device, num_threads)?;
         let decoder = TextDecoder::load(&config.text, &store)?;
+        decoder.prepare_cuda(&config.text, &store, &backend)?;
         let vision = if let Some(ref vcfg) = config.vision {
             if store
                 .get_any(&[
@@ -126,6 +139,7 @@ impl MuseGlimmerModel {
             &self.store,
             &self.backend,
             &mut session.kv,
+            session.gpu_kv.as_mut(),
             &mut session.scratch,
             tokens,
             start_pos,
@@ -157,6 +171,7 @@ impl MuseGlimmerModel {
             &self.store,
             &self.backend,
             &mut session.kv,
+            session.gpu_kv.as_mut(),
             &mut session.scratch,
             embeddings,
             seq_len,

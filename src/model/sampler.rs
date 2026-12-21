@@ -92,31 +92,66 @@ pub fn sample_token(logits: &mut [f32], params: &SamplingParams, rng: &mut Rng) 
     }
 
     let inv_t = 1.0 / params.temperature;
-    let mut max_v = f32::NEG_INFINITY;
-    for v in logits.iter_mut() {
-        *v *= inv_t;
-        if *v > max_v {
-            max_v = *v;
-        }
-    }
-
-    let mut candidates: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| (i, (v - max_v).exp()))
-        .collect();
-
-    let top_k = if params.top_k > 0 && params.top_k < candidates.len() {
+    let top_k = if params.top_k > 0 && params.top_k < logits.len() {
         params.top_k
     } else {
-        candidates.len()
+        logits.len()
     };
 
-    candidates.select_nth_unstable_by(top_k - 1, |a, b| b.1.total_cmp(&a.1));
-    candidates.truncate(top_k);
-    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    // Select top-k candidates on raw logits BEFORE computing `exp()` to avoid
+    // running 200k+ scalar `exp()` calls and multi-MB allocations every token.
+    let mut candidates: Vec<(usize, f32)> = if top_k < logits.len() && top_k <= 256 {
+        let mut top: Vec<(usize, f32)> = Vec::with_capacity(top_k + 1);
+        let mut min_val = f32::NEG_INFINITY;
+        let mut min_pos = 0usize;
+        for (i, &raw) in logits.iter().enumerate() {
+            let v = raw * inv_t;
+            if top.len() < top_k {
+                top.push((i, v));
+                if top.len() == top_k {
+                    min_pos = 0;
+                    min_val = top[0].1;
+                    for (j, &(_, tv)) in top.iter().enumerate().skip(1) {
+                        if tv < min_val {
+                            min_val = tv;
+                            min_pos = j;
+                        }
+                    }
+                }
+            } else if v > min_val {
+                top[min_pos] = (i, v);
+                min_pos = 0;
+                min_val = top[0].1;
+                for (j, &(_, tv)) in top.iter().enumerate().skip(1) {
+                    if tv < min_val {
+                        min_val = tv;
+                        min_pos = j;
+                    }
+                }
+            }
+        }
+        top
+    } else {
+        let mut all: Vec<(usize, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i, v * inv_t))
+            .collect();
+        if top_k < all.len() {
+            all.select_nth_unstable_by(top_k - 1, |a, b| b.1.total_cmp(&a.1));
+            all.truncate(top_k);
+        }
+        all
+    };
 
-    let total: f32 = candidates.iter().map(|(_, p)| *p).sum();
+    candidates.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let max_v = candidates[0].1;
+    let mut total = 0.0f32;
+    for (_, v) in candidates.iter_mut() {
+        let p = (*v - max_v).exp();
+        *v = p;
+        total += p;
+    }
     if total <= 0.0 {
         return candidates[0].0 as u32;
     }

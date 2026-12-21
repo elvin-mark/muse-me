@@ -12,9 +12,10 @@
 
 use crate::config::TextConfig;
 use crate::error::{Error, Result};
+use crate::kernels::cuda::{GpuForwardOutcome, GpuKvCache, LayerUploadSpec};
 use crate::kernels::{scalar, Backend};
 use crate::model::kv_cache::KvCache;
-use crate::safetensors::SafetensorsStore;
+use crate::safetensors::{SafetensorsStore, TensorHandle};
 use crate::tensor::TensorView;
 
 /// Pre-materialized 1D norm weights for a single decoder layer (tiny memory footprint).
@@ -26,6 +27,18 @@ pub struct DecoderLayerNorms {
     /// Optional explicit per-head Q/K norm weights (present in llama.cpp GGUFs).
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
+}
+
+/// Pre-resolved O(1) tensor handles for a single decoder layer (zero string formatting in hot loop).
+struct DecoderLayerHandles {
+    wq: TensorHandle,
+    wk: TensorHandle,
+    wv: TensorHandle,
+    wg: TensorHandle,
+    wo: TensorHandle,
+    w_mg: TensorHandle,
+    w_mu: TensorHandle,
+    w_md: TensorHandle,
 }
 
 /// Precomputed `cos`/`sin` NeoX RoPE table for a given `theta`.
@@ -182,7 +195,8 @@ impl DecoderScratch {
         self.mlp_gate.resize(seq_len * inter, 0.0);
         self.mlp_up.resize(seq_len * inter, 0.0);
         self.mlp_down.resize(seq_len * h, 0.0);
-        self.scores.resize(max_kv_len.max(1), 0.0);
+        self.scores
+            .resize(cfg.num_attention_heads * max_kv_len.max(1), 0.0);
     }
 }
 
@@ -192,17 +206,33 @@ impl Default for DecoderScratch {
     }
 }
 
-/// Loaded Muse-Glimmer language decoder state (norm caches + RoPE tables).
+/// Loaded Muse-Glimmer language decoder state (norm caches, pre-resolved weight handles, RoPE tables).
 pub struct TextDecoder {
     pub layer_norms: Vec<DecoderLayerNorms>,
     pub final_norm: Vec<f32>,
+    embed_handle: TensorHandle,
+    lm_head_handle: TensorHandle,
+    layer_handles: Vec<DecoderLayerHandles>,
     rope_caches: Vec<RopeCache>,
 }
 
 impl TextDecoder {
-    /// Validate required weights and pre-materialize 1D norm vectors & RoPE tables.
+    /// Validate required weights and pre-materialize 1D norm vectors, handles & RoPE tables.
     pub fn load(cfg: &TextConfig, store: &SafetensorsStore) -> Result<Self> {
+        let embed_handle = resolve_text_handle(store, "embed_tokens.weight")?;
+        let lm_head_handle = store
+            .resolve_any(&[
+                "lm_head.weight",
+                "model.language_model.lm_head.weight",
+                "language_model.lm_head.weight",
+                "model.language_model.embed_tokens.weight",
+                "language_model.embed_tokens.weight",
+                "embed_tokens.weight",
+            ])
+            .ok_or_else(|| Error::Model("missing lm_head.weight / embed_tokens.weight".into()))?;
+
         let mut layer_norms = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut layer_handles = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let input_layernorm =
                 get_text_tensor(store, &format!("layers.{l}.input_layernorm.weight"))?.to_f32_vec();
@@ -225,6 +255,7 @@ impl TextDecoder {
                 .map(|t| t.to_f32_vec());
             let k_norm = try_text_tensor(store, &format!("layers.{l}.self_attn.k_norm.weight"))
                 .map(|t| t.to_f32_vec());
+
             layer_norms.push(DecoderLayerNorms {
                 input_layernorm,
                 post_attention_layernorm,
@@ -232,6 +263,16 @@ impl TextDecoder {
                 post_feedforward_layernorm,
                 q_norm,
                 k_norm,
+            });
+            layer_handles.push(DecoderLayerHandles {
+                wq: resolve_text_handle(store, &format!("layers.{l}.self_attn.q_proj.weight"))?,
+                wk: resolve_text_handle(store, &format!("layers.{l}.self_attn.k_proj.weight"))?,
+                wv: resolve_text_handle(store, &format!("layers.{l}.self_attn.v_proj.weight"))?,
+                wg: resolve_text_handle(store, &format!("layers.{l}.self_attn.gate_proj.weight"))?,
+                wo: resolve_text_handle(store, &format!("layers.{l}.self_attn.o_proj.weight"))?,
+                w_mg: resolve_text_handle(store, &format!("layers.{l}.mlp.gate_proj.weight"))?,
+                w_mu: resolve_text_handle(store, &format!("layers.{l}.mlp.up_proj.weight"))?,
+                w_md: resolve_text_handle(store, &format!("layers.{l}.mlp.down_proj.weight"))?,
             });
         }
         let final_norm = get_text_tensor(store, "norm.weight")?.to_f32_vec();
@@ -248,8 +289,47 @@ impl TextDecoder {
         Ok(Self {
             layer_norms,
             final_norm,
+            embed_handle,
+            lm_head_handle,
+            layer_handles,
             rope_caches,
         })
+    }
+
+    /// Pre-upload as many whole decoder layers (and `lm_head`) as fit into CUDA VRAM.
+    /// Returns the number of GPU-resident layers (0 on CPU).
+    pub fn prepare_cuda(
+        &self,
+        cfg: &TextConfig,
+        store: &SafetensorsStore,
+        backend: &Backend,
+    ) -> Result<usize> {
+        let Some(ref cuda) = backend.cuda else {
+            return Ok(0);
+        };
+        let specs: Vec<LayerUploadSpec<'_>> = self
+            .layer_norms
+            .iter()
+            .zip(self.layer_handles.iter())
+            .map(|(n, h)| LayerUploadSpec {
+                input_ln: &n.input_layernorm,
+                post_attn_ln: &n.post_attention_layernorm,
+                pre_ffn_ln: &n.pre_feedforward_layernorm,
+                post_ffn_ln: &n.post_feedforward_layernorm,
+                q_norm: n.q_norm.as_deref(),
+                k_norm: n.k_norm.as_deref(),
+                wq: store.view(h.wq),
+                wk: store.view(h.wk),
+                wv: store.view(h.wv),
+                wg: store.view(h.wg),
+                wo: store.view(h.wo),
+                w_mg: store.view(h.w_mg),
+                w_mu: store.view(h.w_mu),
+                w_md: store.view(h.w_md),
+            })
+            .collect();
+        let lm_head = store.view(self.lm_head_handle);
+        cuda.prepare_decoder(cfg, &specs, &self.final_norm, &lm_head)
     }
 
     /// Embed `tokens` into `out[tokens.len(), hidden_size]` with weightless RMSNorm.
@@ -261,7 +341,7 @@ impl TextDecoder {
         tokens: &[u32],
         out: &mut [f32],
     ) -> Result<()> {
-        let wte = get_text_tensor(store, "embed_tokens.weight")?;
+        let wte = store.view(self.embed_handle);
         backend.embedding_lookup(out, tokens, &wte, cfg.hidden_size);
         scalar::rmsnorm_noscale_inplace(out, tokens.len(), cfg.hidden_size, cfg.rms_norm_eps);
         Ok(())
@@ -275,6 +355,7 @@ impl TextDecoder {
         store: &SafetensorsStore,
         backend: &Backend,
         kv: &mut KvCache,
+        gpu_kv: Option<&mut GpuKvCache>,
         scratch: &mut DecoderScratch,
         tokens: &[u32],
         start_pos: usize,
@@ -287,7 +368,7 @@ impl TextDecoder {
         scratch.ensure(cfg, seq_len, start_pos + seq_len);
         self.embed_tokens(cfg, store, backend, tokens, &mut scratch.x)?;
         self.forward_hidden(
-            cfg, store, backend, kv, scratch, seq_len, start_pos, out_logits,
+            cfg, store, backend, kv, gpu_kv, scratch, seq_len, start_pos, out_logits,
         )
     }
 
@@ -299,6 +380,7 @@ impl TextDecoder {
         store: &SafetensorsStore,
         backend: &Backend,
         kv: &mut KvCache,
+        gpu_kv: Option<&mut GpuKvCache>,
         scratch: &mut DecoderScratch,
         embeddings: &[f32],
         seq_len: usize,
@@ -311,7 +393,7 @@ impl TextDecoder {
         scratch.ensure(cfg, seq_len, start_pos + seq_len);
         scratch.x.copy_from_slice(embeddings);
         self.forward_hidden(
-            cfg, store, backend, kv, scratch, seq_len, start_pos, out_logits,
+            cfg, store, backend, kv, gpu_kv, scratch, seq_len, start_pos, out_logits,
         )
     }
 
@@ -322,11 +404,33 @@ impl TextDecoder {
         store: &SafetensorsStore,
         backend: &Backend,
         kv: &mut KvCache,
+        gpu_kv: Option<&mut GpuKvCache>,
         scratch: &mut DecoderScratch,
         seq_len: usize,
         start_pos: usize,
         out_logits: &mut [f32],
     ) -> Result<()> {
+        let mut start_layer = 0usize;
+        if let (Some(ref cuda), Some(gkv)) = (&backend.cuda, gpu_kv) {
+            match cuda.forward_decoder(
+                cfg,
+                gkv,
+                &mut scratch.x,
+                seq_len,
+                start_pos,
+                out_logits,
+            )? {
+                GpuForwardOutcome::Complete => {
+                    kv.set_current_pos(start_pos + seq_len);
+                    return Ok(());
+                }
+                GpuForwardOutcome::ContinueOnCpuFromLayer(next_l) => {
+                    start_layer = next_l;
+                }
+            }
+        }
+
+        let cpu = &backend.cpu;
         let h = cfg.hidden_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
@@ -334,8 +438,9 @@ impl TextDecoder {
         let attn_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
         let gqa_group = cfg.num_attention_heads / cfg.num_key_value_heads;
 
-        for l in 0..cfg.num_hidden_layers {
+        for l in start_layer..cfg.num_hidden_layers {
             let norms = &self.layer_norms[l];
+            let handles = &self.layer_handles[l];
 
             // 1. Pre-attention RMSNorm (centered `1 + w` for HF, standard `w` for pre-centered GGUF)
             apply_layer_rmsnorm(
@@ -348,40 +453,16 @@ impl TextDecoder {
                 cfg.norms_precentered,
             );
 
-            // 2. Q, K, V, Gate projections
-            let wq = get_text_tensor(store, &format!("layers.{l}.self_attn.q_proj.weight"))?;
-            let wk = get_text_tensor(store, &format!("layers.{l}.self_attn.k_proj.weight"))?;
-            let wv = get_text_tensor(store, &format!("layers.{l}.self_attn.v_proj.weight"))?;
-            let wg = get_text_tensor(store, &format!("layers.{l}.self_attn.gate_proj.weight"))?;
+            // 2. Q, K, V, Gate projections (O(1) handles, optimized CPU SIMD GEMV/GEMM)
+            let wq = store.view(handles.wq);
+            let wk = store.view(handles.wk);
+            let wv = store.view(handles.wv);
+            let wg = store.view(handles.wg);
 
-            backend.gemm(
-                &mut scratch.q,
-                &scratch.norm_x,
-                &wq,
-                None,
-                seq_len,
-                q_dim,
-                h,
-            )?;
-            backend.gemm(
-                &mut scratch.k,
-                &scratch.norm_x,
-                &wk,
-                None,
-                seq_len,
-                kv_dim,
-                h,
-            )?;
-            backend.gemm(
-                &mut scratch.v,
-                &scratch.norm_x,
-                &wv,
-                None,
-                seq_len,
-                kv_dim,
-                h,
-            )?;
-            backend.gemm(
+            cpu.gemm(&mut scratch.q, &scratch.norm_x, &wq, None, seq_len, q_dim, h);
+            cpu.gemm(&mut scratch.k, &scratch.norm_x, &wk, None, seq_len, kv_dim, h);
+            cpu.gemm(&mut scratch.v, &scratch.norm_x, &wv, None, seq_len, kv_dim, h);
+            cpu.gemm(
                 &mut scratch.attn_gate,
                 &scratch.norm_x,
                 &wg,
@@ -389,10 +470,9 @@ impl TextDecoder {
                 seq_len,
                 q_dim,
                 h,
-            )?;
+            );
 
-            // 3. QK-Norm: use explicit GGUF q_norm/k_norm weights when present,
-            // otherwise scaleless RMSNorm + qk_scale_factor on Q.
+            // 3. QK-Norm
             if let Some(ref wqn) = norms.q_norm {
                 rmsnorm_inplace(
                     &mut scratch.q,
@@ -462,9 +542,10 @@ impl TextDecoder {
                 }
             }
 
-            // 5 & 6. Store K, V into layer KV cache and run causal GQA attention per token
-            // (interleaved per token so sliding-window ring buffers never overwrite earlier positions
-            // before those positions attend to their own window).
+            // 5 & 6. Store K, V into layer KV cache and run parallel causal GQA attention per token
+            let n_heads = cfg.num_attention_heads;
+            let head_dim = cfg.head_dim;
+            let score_stride = (start_pos + seq_len).max(1);
             for t in 0..seq_len {
                 let q_pos = start_pos + t;
                 kv.store(
@@ -478,34 +559,70 @@ impl TextDecoder {
                 let qt = &scratch.q[t * q_dim..(t + 1) * q_dim];
                 let out_t = &mut scratch.attn_out[t * q_dim..(t + 1) * q_dim];
 
-                for head in 0..cfg.num_attention_heads {
-                    let kv_head = head / gqa_group;
-                    let qh = &qt[head * cfg.head_dim..(head + 1) * cfg.head_dim];
-                    let scores = &mut scratch.scores[..kv_len];
+                if n_heads >= 4 && kv_len >= 16 && cpu.pool.num_threads() > 1 {
+                    let out_ptr = SyncPtr(out_t.as_mut_ptr());
+                    let scores_ptr = SyncPtr(scratch.scores.as_mut_ptr());
+                    let kv_ref: &KvCache = kv;
+                    cpu.pool.parallel_for(n_heads, |h_start, h_end| {
+                        for head in h_start..h_end {
+                            let kv_head = head / gqa_group;
+                            let qh = &qt[head * head_dim..(head + 1) * head_dim];
+                            let scores = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    scores_ptr.add(head * score_stride),
+                                    kv_len,
+                                )
+                            };
+                            for (i, s) in scores.iter_mut().enumerate() {
+                                let k_row = kv_ref.k_at(l, k_start + i);
+                                let kh = &k_row[kv_head * head_dim..(kv_head + 1) * head_dim];
+                                *s = cpu.dot_f32(qh, kh) * attn_scale;
+                            }
+                            scalar::softmax_inplace(scores);
 
-                    for (i, s) in scores.iter_mut().enumerate() {
-                        let k_row = kv.k_at(l, k_start + i);
-                        let kh = &k_row[kv_head * cfg.head_dim..(kv_head + 1) * cfg.head_dim];
-                        *s = backend.dot_f32(qh, kh) * attn_scale;
-                    }
-                    scalar::softmax_inplace(scores);
+                            let oh = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    out_ptr.add(head * head_dim),
+                                    head_dim,
+                                )
+                            };
+                            oh.fill(0.0);
+                            for (i, &p) in scores.iter().enumerate() {
+                                let v_row = kv_ref.v_at(l, k_start + i);
+                                let vh = &v_row[kv_head * head_dim..(kv_head + 1) * head_dim];
+                                cpu.axpy_f32(oh, vh, p);
+                            }
+                        }
+                    });
+                } else {
+                    for head in 0..n_heads {
+                        let kv_head = head / gqa_group;
+                        let qh = &qt[head * head_dim..(head + 1) * head_dim];
+                        let scores = &mut scratch.scores[..kv_len];
+                        for (i, s) in scores.iter_mut().enumerate() {
+                            let k_row = kv.k_at(l, k_start + i);
+                            let kh = &k_row[kv_head * head_dim..(kv_head + 1) * head_dim];
+                            *s = cpu.dot_f32(qh, kh) * attn_scale;
+                        }
+                        scalar::softmax_inplace(scores);
 
-                    let oh = &mut out_t[head * cfg.head_dim..(head + 1) * cfg.head_dim];
-                    oh.fill(0.0);
-                    for (i, &p) in scores.iter().enumerate() {
-                        let v_row = kv.v_at(l, k_start + i);
-                        let vh = &v_row[kv_head * cfg.head_dim..(kv_head + 1) * cfg.head_dim];
-                        backend.axpy_f32(oh, vh, p);
+                        let oh = &mut out_t[head * head_dim..(head + 1) * head_dim];
+                        oh.fill(0.0);
+                        for (i, &p) in scores.iter().enumerate() {
+                            let v_row = kv.v_at(l, k_start + i);
+                            let vh = &v_row[kv_head * head_dim..(kv_head + 1) * head_dim];
+                            cpu.axpy_f32(oh, vh, p);
+                        }
                     }
                 }
             }
 
-            // 7. Sigmoid output gate
-            scalar::sigmoid_gate_inplace(&mut scratch.attn_out, &scratch.attn_gate);
+            // 7. Sigmoid output gate (parallelized for large vectors)
+            parallel_sigmoid_gate(cpu, &mut scratch.attn_out, &scratch.attn_gate);
 
             // 8. Output projection
-            let wo = get_text_tensor(store, &format!("layers.{l}.self_attn.o_proj.weight"))?;
-            backend.gemm(
+            let wo = store.view(handles.wo);
+            cpu.gemm(
                 &mut scratch.proj_out,
                 &scratch.attn_out,
                 &wo,
@@ -513,7 +630,7 @@ impl TextDecoder {
                 seq_len,
                 h,
                 q_dim,
-            )?;
+            );
 
             // 9. Post-attention RMSNorm (post_norm_eps) + residual
             apply_layer_rmsnorm(
@@ -539,10 +656,10 @@ impl TextDecoder {
             );
 
             // 11. SwiGLU MLP
-            let w_mg = get_text_tensor(store, &format!("layers.{l}.mlp.gate_proj.weight"))?;
-            let w_mu = get_text_tensor(store, &format!("layers.{l}.mlp.up_proj.weight"))?;
-            let w_md = get_text_tensor(store, &format!("layers.{l}.mlp.down_proj.weight"))?;
-            backend.gemm(
+            let w_mg = store.view(handles.w_mg);
+            let w_mu = store.view(handles.w_mu);
+            let w_md = store.view(handles.w_md);
+            cpu.gemm(
                 &mut scratch.mlp_gate,
                 &scratch.norm_x,
                 &w_mg,
@@ -550,8 +667,8 @@ impl TextDecoder {
                 seq_len,
                 inter,
                 h,
-            )?;
-            backend.gemm(
+            );
+            cpu.gemm(
                 &mut scratch.mlp_up,
                 &scratch.norm_x,
                 &w_mu,
@@ -559,9 +676,9 @@ impl TextDecoder {
                 seq_len,
                 inter,
                 h,
-            )?;
-            scalar::swiglu_inplace(&mut scratch.mlp_gate, &scratch.mlp_up);
-            backend.gemm(
+            );
+            parallel_swiglu(cpu, &mut scratch.mlp_gate, &scratch.mlp_up);
+            cpu.gemm(
                 &mut scratch.mlp_down,
                 &scratch.mlp_gate,
                 &w_md,
@@ -569,7 +686,7 @@ impl TextDecoder {
                 seq_len,
                 h,
                 inter,
-            )?;
+            );
 
             // 12. Post-FFN RMSNorm (post_norm_eps) + residual
             apply_layer_rmsnorm(
@@ -592,18 +709,8 @@ impl TextDecoder {
         scalar::rmsnorm(last_norm, last_x, &self.final_norm, 1, h, cfg.rms_norm_eps);
 
         // LM head (or tied embed_tokens.weight)
-        let w_lm = store
-            .get_any(&[
-                "lm_head.weight",
-                "model.language_model.lm_head.weight",
-                "language_model.lm_head.weight",
-                "model.language_model.embed_tokens.weight",
-                "language_model.embed_tokens.weight",
-                "embed_tokens.weight",
-            ])
-            .ok_or_else(|| Error::Model("missing lm_head.weight / embed_tokens.weight".into()))?;
-
-        backend.gemm(
+        let w_lm = store.view(self.lm_head_handle);
+        cpu.gemm(
             &mut out_logits[..cfg.vocab_size],
             last_norm,
             &w_lm,
@@ -611,16 +718,61 @@ impl TextDecoder {
             1,
             cfg.vocab_size,
             h,
-        )?;
+        );
 
-        // Pre-scale by output_multiplier and apply Gemma-style tanh softcap
-        scalar::logit_softcap_inplace(
+        // Pre-scale by output_multiplier and apply Gemma-style tanh softcap (parallelized)
+        parallel_logit_softcap(
+            cpu,
             &mut out_logits[..cfg.vocab_size],
             cfg.output_multiplier,
             cfg.final_logit_softcapping,
         );
         Ok(())
     }
+}
+
+fn parallel_swiglu(cpu: &crate::kernels::cpu::CpuBackend, gate: &mut [f32], up: &[f32]) {
+    let n = gate.len();
+    if n < 4096 || cpu.pool.num_threads() <= 1 {
+        scalar::swiglu_inplace(gate, up);
+        return;
+    }
+    let gp = SyncPtr(gate.as_mut_ptr());
+    cpu.pool.parallel_for(n, |start, end| {
+        let g = unsafe { std::slice::from_raw_parts_mut(gp.add(start), end - start) };
+        scalar::swiglu_inplace(g, &up[start..end]);
+    });
+}
+
+fn parallel_sigmoid_gate(cpu: &crate::kernels::cpu::CpuBackend, out: &mut [f32], gate: &[f32]) {
+    let n = out.len();
+    if n < 4096 || cpu.pool.num_threads() <= 1 {
+        scalar::sigmoid_gate_inplace(out, gate);
+        return;
+    }
+    let op = SyncPtr(out.as_mut_ptr());
+    cpu.pool.parallel_for(n, |start, end| {
+        let o = unsafe { std::slice::from_raw_parts_mut(op.add(start), end - start) };
+        scalar::sigmoid_gate_inplace(o, &gate[start..end]);
+    });
+}
+
+fn parallel_logit_softcap(
+    cpu: &crate::kernels::cpu::CpuBackend,
+    logits: &mut [f32],
+    output_multiplier: f32,
+    softcap: f32,
+) {
+    let n = logits.len();
+    if n < 4096 || cpu.pool.num_threads() <= 1 {
+        scalar::logit_softcap_inplace(logits, output_multiplier, softcap);
+        return;
+    }
+    let lp = SyncPtr(logits.as_mut_ptr());
+    cpu.pool.parallel_for(n, |start, end| {
+        let slice = unsafe { std::slice::from_raw_parts_mut(lp.add(start), end - start) };
+        scalar::logit_softcap_inplace(slice, output_multiplier, softcap);
+    });
 }
 
 fn apply_layer_rmsnorm(
@@ -650,6 +802,29 @@ fn rmsnorm_inplace(x: &mut [f32], weight: &[f32], rows: usize, dim: usize, eps: 
     }
 }
 
+#[derive(Clone, Copy)]
+struct SyncPtr(*mut f32);
+
+// SAFETY: Callers guarantee disjoint index ranges per worker thread.
+unsafe impl Send for SyncPtr {}
+unsafe impl Sync for SyncPtr {}
+
+impl SyncPtr {
+    #[inline]
+    unsafe fn add(self, offset: usize) -> *mut f32 {
+        self.0.add(offset)
+    }
+}
+
+fn resolve_text_handle(store: &SafetensorsStore, suffix: &str) -> Result<TensorHandle> {
+    let c1 = format!("model.language_model.{suffix}");
+    let c2 = format!("language_model.{suffix}");
+    let c3 = format!("model.{suffix}");
+    store
+        .resolve_any(&[c1.as_str(), c2.as_str(), c3.as_str(), suffix])
+        .ok_or_else(|| Error::Model(format!("missing text weight tensor '{suffix}'")))
+}
+
 pub fn try_text_tensor<'a>(store: &'a SafetensorsStore, suffix: &str) -> Option<TensorView<'a>> {
     let c1 = format!("model.language_model.{suffix}");
     let c2 = format!("language_model.{suffix}");
@@ -675,7 +850,6 @@ mod tests {
         let q_neox_orig = [0.2f32, -0.5, 0.8, 0.1, -0.3, 0.7, -0.4, 0.6];
         let k_neox_orig = [-0.1f32, 0.9, -0.2, 0.4, 0.5, -0.6, 0.3, -0.8];
 
-        // Permute from NeoX [j, j+half] to interleaved [2j, 2j+1]
         let permute = |v: &[f32; 8]| -> [f32; 8] {
             let mut out = [0.0f32; 8];
             for j in 0..half {

@@ -19,6 +19,9 @@ mod unix_mmap {
     const PROT_READ: i32 = 1;
     const MAP_PRIVATE: i32 = 2;
     const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+    const MADV_WILLNEED: i32 = 3;
+    #[cfg(target_os = "linux")]
+    const MADV_HUGEPAGE: i32 = 14;
 
     extern "C" {
         fn mmap(
@@ -30,6 +33,7 @@ mod unix_mmap {
             offset: i64,
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, length: usize) -> i32;
+        fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
     }
 
     pub struct MmapInner {
@@ -63,6 +67,14 @@ mod unix_mmap {
             };
             if ptr == MAP_FAILED {
                 return Err(io::Error::last_os_error());
+            }
+            // Best-effort kernel hints: reduce TLB misses and prefault sequential weight pages.
+            unsafe {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = madvise(ptr, len, MADV_HUGEPAGE);
+                }
+                let _ = madvise(ptr, len, MADV_WILLNEED);
             }
             Ok(Self { ptr, len })
         }

@@ -1,6 +1,9 @@
 //! Portable scalar compute kernels (also used as reference and fallback).
 
-use crate::tensor::{bf16_to_f32, f16_to_f32, BlockQ4_0, BlockQ8_0, DType};
+use crate::tensor::{
+    bf16_to_f32, f16_to_f32, f16_to_f32_fast, ggml_k4_scale_min, BlockQ4_0, BlockQ8KAct,
+    BlockQ8_0, BlockQ8_0Act, DType,
+};
 
 /// Accurate `erf(x)` via Abramowitz & Stegun 7.1.26 (max error < 1.5e-7, matches `libm::erff`).
 #[inline(always)]
@@ -160,6 +163,96 @@ pub fn dot_f32_bytes_scalar(x: &[f32], w_bytes: &[u8], dtype: DType) -> f32 {
             sum
         }
     }
+}
+
+/// Scalar integer dot product: `BlockQ8_0Act` activations against `.muse` `Q8_0` (36B) or GGML `Q8_0` (34B).
+#[inline]
+pub fn dot_q8_0_q8_0_scalar<const GGML: bool>(x: &[BlockQ8_0Act], w_bytes: &[u8]) -> f32 {
+    let blk_bytes = if GGML { 34 } else { 36 };
+    let q_off = if GGML { 2 } else { 4 };
+    let mut sum = 0.0f32;
+    for (b, xb) in x.iter().enumerate() {
+        let blk = &w_bytes[b * blk_bytes..(b + 1) * blk_bytes];
+        let dw = if GGML {
+            f16_to_f32_fast(u16::from_le_bytes([blk[0], blk[1]]))
+        } else {
+            f32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]])
+        };
+        let mut isum = 0i32;
+        for i in 0..32 {
+            isum += (blk[q_off + i] as i8) as i32 * xb.qs[i] as i32;
+        }
+        sum += (dw * xb.scale) * (isum as f32);
+    }
+    sum
+}
+
+/// Scalar integer dot product: `BlockQ8_0Act` activations against `.muse` `Q4_0` (20B, interleaved)
+/// or GGML `Q4_0` (18B, split-half).
+#[inline]
+pub fn dot_q4_0_q8_0_scalar<const GGML: bool>(x: &[BlockQ8_0Act], w_bytes: &[u8]) -> f32 {
+    let blk_bytes = if GGML { 18 } else { 20 };
+    let q_off = if GGML { 2 } else { 4 };
+    let mut sum = 0.0f32;
+    for (b, xb) in x.iter().enumerate() {
+        let blk = &w_bytes[b * blk_bytes..(b + 1) * blk_bytes];
+        let dw = if GGML {
+            f16_to_f32_fast(u16::from_le_bytes([blk[0], blk[1]]))
+        } else {
+            f32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]])
+        };
+        let mut isum = 0i32;
+        if GGML {
+            for i in 0..16 {
+                let byte = blk[q_off + i];
+                let lo = (byte & 0x0F) as i32;
+                let hi = (byte >> 4) as i32;
+                isum += lo * xb.qs[i] as i32 + hi * xb.qs[16 + i] as i32;
+            }
+        } else {
+            for i in 0..16 {
+                let byte = blk[q_off + i];
+                let lo = (byte & 0x0F) as i32;
+                let hi = (byte >> 4) as i32;
+                isum += lo * xb.qs[2 * i] as i32 + hi * xb.qs[2 * i + 1] as i32;
+            }
+        }
+        sum += (dw * xb.scale) * ((isum - 8 * xb.sum_q) as f32);
+    }
+    sum
+}
+
+/// Scalar integer dot product: `BlockQ8KAct` activations against GGML `Q4_K` (144B / 256 elems).
+#[inline]
+pub fn dot_ggml_q4_k_q8_k_scalar(x: &[BlockQ8KAct], w_bytes: &[u8]) -> f32 {
+    let mut sum = 0.0f32;
+    for (b, xb) in x.iter().enumerate() {
+        let blk = &w_bytes[b * 144..(b + 1) * 144];
+        let d = f16_to_f32_fast(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32_fast(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+
+        let mut sum_pos = 0i32;
+        let mut sum_min = 0i32;
+        for c in 0..4 {
+            let (sc0, m0) = ggml_k4_scale_min(2 * c, scales);
+            let (sc1, m1) = ggml_k4_scale_min(2 * c + 1, scales);
+            sum_min += m0 as i32 * xb.bsums[2 * c] as i32 + m1 as i32 * xb.bsums[2 * c + 1] as i32;
+
+            let q = &qs[c * 32..(c + 1) * 32];
+            let xoff = c * 64;
+            let mut dot0 = 0i32;
+            let mut dot1 = 0i32;
+            for (l, &byte) in q.iter().enumerate() {
+                dot0 += (byte & 0x0F) as i32 * xb.qs[xoff + l] as i32;
+                dot1 += (byte >> 4) as i32 * xb.qs[xoff + 32 + l] as i32;
+            }
+            sum_pos += sc0 as i32 * dot0 + sc1 as i32 * dot1;
+        }
+        sum += xb.scale * (d * sum_pos as f32 - dmin * sum_min as f32);
+    }
+    sum
 }
 
 /// Weightless RMSNorm: `out[i] = x[i] / sqrt(mean(x^2) + eps)` per row.

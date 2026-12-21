@@ -2,6 +2,8 @@
 //!
 //! Supports zero-copy views over `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0` buffers.
 
+use std::sync::OnceLock;
+
 use crate::error::{Error, Result};
 
 /// Supported tensor element / quantization formats.
@@ -148,6 +150,119 @@ pub fn f16_to_f32(h: u16) -> f32 {
         sign | ((exp + 112) << 23) | (mant << 13)
     };
     f32::from_bits(bits)
+}
+
+/// Convert IEEE-754 binary16 bits to `f32` via a 64K-entry lookup table (initialized once).
+#[inline(always)]
+pub fn f16_to_f32_fast(h: u16) -> f32 {
+    static LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut arr = vec![0.0f32; 65536].into_boxed_slice();
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = f16_to_f32(i as u16);
+        }
+        // SAFETY: `arr` has exact length 65536.
+        let raw = Box::into_raw(arr) as *mut [f32; 65536];
+        unsafe { Box::from_raw(raw) }
+    });
+    table[h as usize]
+}
+
+/// Quantized 32-element activation block for integer-SIMD dot products against `Q8_0` / `Q4_0` weights.
+///
+/// Stores `sum_q = sum(qs[0..32])` so 4-bit symmetric weights `w = d_w * (nib - 8)` evaluate as
+/// `d_w * scale * (dot(nib, qs) - 8 * sum_q)` using unsigned×signed SIMD instructions without `-8`.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct BlockQ8_0Act {
+    pub scale: f32,
+    pub sum_q: i32,
+    pub qs: [i8; 32],
+}
+
+impl Default for BlockQ8_0Act {
+    fn default() -> Self {
+        Self {
+            scale: 0.0,
+            sum_q: 0,
+            qs: [0; 32],
+        }
+    }
+}
+
+/// Quantized 256-element activation super-block for integer-SIMD dot products against GGML `Q4_K` weights.
+///
+/// Stores precomputed 32-element sub-block sums `bsums[0..8]` so the `dmin * m` bias term never
+/// recomputes `sum(x)` per output row.
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct BlockQ8KAct {
+    pub scale: f32,
+    pub bsums: [i16; 8],
+    pub qs: [i8; 256],
+}
+
+impl Default for BlockQ8KAct {
+    fn default() -> Self {
+        Self {
+            scale: 0.0,
+            bsums: [0; 8],
+            qs: [0; 256],
+        }
+    }
+}
+
+/// Quantize a contiguous `f32` row (`src.len() % 32 == 0`) into `BlockQ8_0Act` blocks.
+pub fn quantize_activations_q8_0(src: &[f32], dst: &mut [BlockQ8_0Act]) {
+    debug_assert_eq!(src.len() % 32, 0);
+    debug_assert_eq!(dst.len(), src.len() / 32);
+    for (chunk, out) in src.as_chunks::<32>().0.iter().zip(dst.iter_mut()) {
+        let mut amax = 0.0f32;
+        for &v in chunk {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        let scale = amax / 127.0;
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let mut sum_q = 0i32;
+        for (dst_q, &v) in out.qs.iter_mut().zip(chunk.iter()) {
+            let q = (v * inv_scale).round().clamp(-127.0, 127.0) as i8;
+            *dst_q = q;
+            sum_q += q as i32;
+        }
+        out.scale = scale;
+        out.sum_q = sum_q;
+    }
+}
+
+/// Quantize a contiguous `f32` row (`src.len() % 256 == 0`) into `BlockQ8KAct` super-blocks.
+pub fn quantize_activations_q8_k(src: &[f32], dst: &mut [BlockQ8KAct]) {
+    debug_assert_eq!(src.len() % 256, 0);
+    debug_assert_eq!(dst.len(), src.len() / 256);
+    for (chunk, out) in src.as_chunks::<256>().0.iter().zip(dst.iter_mut()) {
+        let mut amax = 0.0f32;
+        for &v in chunk {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        let scale = amax / 127.0;
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        for sb in 0..8 {
+            let base = sb * 32;
+            let mut s = 0i32;
+            for i in 0..32 {
+                let q = (chunk[base + i] * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                out.qs[base + i] = q;
+                s += q as i32;
+            }
+            out.bsums[sb] = s as i16;
+        }
+        out.scale = scale;
+    }
 }
 
 /// Convert `bfloat16` bits to `f32`.

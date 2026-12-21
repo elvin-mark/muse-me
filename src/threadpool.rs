@@ -1,33 +1,42 @@
-//! Lightweight persistent thread pool for parallelizing CPU compute kernels.
+//! Low-latency hybrid spin-wait + condvar persistent thread pool for CPU compute kernels.
 //!
-//! Avoids OS thread creation overhead on every transformer layer while keeping
-//! a simple synchronous `parallel_for` API with zero external crate dependencies.
+//! Uses a lock-free atomic generation counter with bounded spinning between back-to-back
+//! `parallel_for` calls (sub-microsecond wakeup across 400+ GEMMs per token) and parks
+//! workers on a `Condvar` when idle so background CPU usage drops to zero.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::UnsafeCell;
+use std::hint;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 type TaskFn = fn(*const (), usize, usize);
 
+/// Spin iterations before a worker parks itself on the condvar (~200–400 µs on modern CPUs).
+const WORKER_SPIN_ITERS: u32 = 40_000;
+
 struct Job {
-    generation: u64,
     func: TaskFn,
     ctx: *const (),
     total: usize,
     active_workers: usize,
-    shutdown: bool,
 }
-
-// SAFETY: `ctx` is only dereferenced while the submitting thread blocks on
-// `done_cvar` waiting for all workers to finish the generation.
-unsafe impl Send for Job {}
 
 struct Shared {
-    state: Mutex<Job>,
-    work_cvar: Condvar,
-    done_cvar: Condvar,
+    job: UnsafeCell<Job>,
+    generation: AtomicU64,
     completed: AtomicUsize,
+    sleepers: AtomicUsize,
+    shutdown: AtomicBool,
+    park_lock: Mutex<()>,
+    work_cvar: Condvar,
 }
+
+// SAFETY: `job` is written only by the submitting thread when no worker is active
+// (`completed == expected`), published via `generation.store(..., Release)`, and read by
+// workers only after observing the new `generation` with `Ordering::Acquire`.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
 
 /// Persistent worker thread pool.
 pub struct ThreadPool {
@@ -50,17 +59,18 @@ impl ThreadPool {
         .max(1);
 
         let shared = Arc::new(Shared {
-            state: Mutex::new(Job {
-                generation: 0,
+            job: UnsafeCell::new(Job {
                 func: noop_task,
                 ctx: std::ptr::null(),
                 total: 0,
                 active_workers: 0,
-                shutdown: false,
             }),
-            work_cvar: Condvar::new(),
-            done_cvar: Condvar::new(),
+            generation: AtomicU64::new(0),
             completed: AtomicUsize::new(0),
+            sleepers: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            park_lock: Mutex::new(()),
+            work_cvar: Condvar::new(),
         });
 
         let mut handles = Vec::with_capacity(n.saturating_sub(1));
@@ -104,16 +114,29 @@ impl ThreadPool {
             func(start, end);
         }
 
-        self.shared.completed.store(0, Ordering::Release);
-        {
-            let mut job = self.shared.state.lock().expect("threadpool mutex poisoned");
-            job.func = trampoline::<F>;
-            job.ctx = ctx_ptr;
-            job.total = total;
-            job.active_workers = active;
-            job.generation += 1;
+        // Publish job payload before bumping `generation` with Release ordering.
+        // SAFETY: No workers are executing from any previous generation.
+        unsafe {
+            *self.shared.job.get() = Job {
+                func: trampoline::<F>,
+                ctx: ctx_ptr,
+                total,
+                active_workers: active,
+            };
         }
-        self.shared.work_cvar.notify_all();
+        self.shared.completed.store(0, Ordering::Release);
+        let next_gen = self.shared.generation.load(Ordering::Relaxed) + 1;
+        self.shared.generation.store(next_gen, Ordering::Release);
+
+        // Only acquire the mutex / syscall if one or more workers are parked on the condvar.
+        if self.shared.sleepers.load(Ordering::Acquire) > 0 {
+            let _guard = self
+                .shared
+                .park_lock
+                .lock()
+                .expect("threadpool mutex poisoned");
+            self.shared.work_cvar.notify_all();
+        }
 
         // Calling thread executes chunk 0.
         let (s0, e0) = partition(total, active, 0);
@@ -121,16 +144,15 @@ impl ThreadPool {
             f(s0, e0);
         }
 
-        // Wait for the (active - 1) background workers to finish.
+        // Wait for the (active - 1) background workers to complete.
         let expected = active - 1;
-        if self.shared.completed.load(Ordering::Acquire) < expected {
-            let mut job = self.shared.state.lock().expect("threadpool mutex poisoned");
-            while self.shared.completed.load(Ordering::Acquire) < expected {
-                job = self
-                    .shared
-                    .done_cvar
-                    .wait(job)
-                    .expect("threadpool condvar poisoned");
+        let mut spins = 0u32;
+        while self.shared.completed.load(Ordering::Acquire) < expected {
+            if spins < 2048 {
+                hint::spin_loop();
+                spins += 1;
+            } else {
+                thread::yield_now();
             }
         }
     }
@@ -138,12 +160,17 @@ impl ThreadPool {
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::Release);
+        let next_gen = self.shared.generation.load(Ordering::Relaxed) + 1;
+        self.shared.generation.store(next_gen, Ordering::Release);
         {
-            let mut job = self.shared.state.lock().expect("threadpool mutex poisoned");
-            job.shutdown = true;
-            job.generation += 1;
+            let _guard = self
+                .shared
+                .park_lock
+                .lock()
+                .expect("threadpool mutex poisoned");
+            self.shared.work_cvar.notify_all();
         }
-        self.shared.work_cvar.notify_all();
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
@@ -164,19 +191,44 @@ fn partition(total: usize, workers: usize, id: usize) -> (usize, usize) {
 fn worker_loop(worker_id: usize, shared: Arc<Shared>) {
     let mut last_gen = 0u64;
     loop {
-        let (func, ctx, total, active) = {
-            let mut job = shared.state.lock().expect("threadpool mutex poisoned");
-            while job.generation == last_gen {
-                job = shared
+        // Fast path: spin briefly waiting for the next generation.
+        let mut cur_gen = shared.generation.load(Ordering::Acquire);
+        if cur_gen == last_gen {
+            for _ in 0..WORKER_SPIN_ITERS {
+                hint::spin_loop();
+                cur_gen = shared.generation.load(Ordering::Acquire);
+                if cur_gen != last_gen {
+                    break;
+                }
+            }
+        }
+
+        // Slow path: park on condvar when idle so background CPU drops to 0%.
+        if cur_gen == last_gen {
+            let mut guard = shared.park_lock.lock().expect("threadpool mutex poisoned");
+            shared.sleepers.fetch_add(1, Ordering::SeqCst);
+            loop {
+                cur_gen = shared.generation.load(Ordering::Acquire);
+                if cur_gen != last_gen {
+                    break;
+                }
+                guard = shared
                     .work_cvar
-                    .wait(job)
+                    .wait(guard)
                     .expect("threadpool condvar poisoned");
             }
-            if job.shutdown {
-                return;
-            }
-            last_gen = job.generation;
-            (job.func, job.ctx, job.total, job.active_workers)
+            shared.sleepers.fetch_sub(1, Ordering::Release);
+        }
+
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        last_gen = cur_gen;
+
+        // SAFETY: `generation.load(Acquire)` synchronizes with the publisher's `Release`.
+        let (func, ctx, total, active) = unsafe {
+            let j = &*shared.job.get();
+            (j.func, j.ctx, j.total, j.active_workers)
         };
 
         if worker_id < active {
@@ -184,11 +236,7 @@ fn worker_loop(worker_id: usize, shared: Arc<Shared>) {
             if s < e {
                 func(ctx, s, e);
             }
-            let prev = shared.completed.fetch_add(1, Ordering::AcqRel);
-            if prev + 1 == active - 1 {
-                let _guard = shared.state.lock().expect("threadpool mutex poisoned");
-                shared.done_cvar.notify_one();
-            }
+            shared.completed.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
@@ -201,11 +249,13 @@ mod tests {
     #[test]
     fn parallel_for_covers_every_index_once() {
         let pool = ThreadPool::new(4);
-        let sum = AtomicUsize::new(0);
-        pool.parallel_for(1000, |s, e| {
-            let local: usize = (s..e).sum();
-            sum.fetch_add(local, Ordering::Relaxed);
-        });
-        assert_eq!(sum.load(Ordering::Relaxed), (0..1000usize).sum());
+        for _ in 0..32 {
+            let sum = AtomicUsize::new(0);
+            pool.parallel_for(1000, |s, e| {
+                let local: usize = (s..e).sum();
+                sum.fetch_add(local, Ordering::Relaxed);
+            });
+            assert_eq!(sum.load(Ordering::Relaxed), (0..1000usize).sum());
+        }
     }
 }

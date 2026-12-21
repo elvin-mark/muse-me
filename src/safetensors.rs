@@ -22,9 +22,14 @@ struct TensorEntry {
 /// Collection of memory-mapped weight files (`.safetensors`, `.muse`, or `.gguf`).
 pub struct SafetensorsStore {
     shards: Vec<MmapFile>,
-    tensors: HashMap<String, TensorEntry>,
+    entries: Vec<TensorEntry>,
+    tensors: HashMap<String, usize>,
     gguf_meta: HashMap<String, GgufValue>,
 }
+
+/// O(1) pre-resolved handle to a tensor inside a `SafetensorsStore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TensorHandle(usize);
 
 impl SafetensorsStore {
     /// Load all weight shards from a model directory or a single `.safetensors`/`.muse`/`.gguf` file.
@@ -38,6 +43,7 @@ impl SafetensorsStore {
         }
 
         let mut shards = Vec::with_capacity(shard_paths.len());
+        let mut entries = Vec::new();
         let mut tensors = HashMap::new();
         let mut gguf_meta = HashMap::new();
 
@@ -50,28 +56,18 @@ impl SafetensorsStore {
                     gguf_meta.insert(k, v);
                 }
                 for t in parsed.tensors {
+                    let idx = entries.len();
+                    entries.push(TensorEntry {
+                        shard_idx,
+                        dtype: t.dtype,
+                        shape: t.shape,
+                        data_start: t.data_start,
+                        data_end: t.data_end,
+                    });
                     if let Some(alias) = gguf::map_gguf_tensor_name(&t.name) {
-                        tensors.insert(
-                            alias,
-                            TensorEntry {
-                                shard_idx,
-                                dtype: t.dtype,
-                                shape: t.shape.clone(),
-                                data_start: t.data_start,
-                                data_end: t.data_end,
-                            },
-                        );
+                        tensors.insert(alias, idx);
                     }
-                    tensors.insert(
-                        t.name,
-                        TensorEntry {
-                            shard_idx,
-                            dtype: t.dtype,
-                            shape: t.shape,
-                            data_start: t.data_start,
-                            data_end: t.data_end,
-                        },
-                    );
+                    tensors.insert(t.name, idx);
                 }
                 shards.push(mmap);
                 continue;
@@ -174,16 +170,15 @@ impl SafetensorsStore {
                     )));
                 }
 
-                tensors.insert(
-                    name.clone(),
-                    TensorEntry {
-                        shard_idx,
-                        dtype,
-                        shape,
-                        data_start,
-                        data_end,
-                    },
-                );
+                let idx = entries.len();
+                entries.push(TensorEntry {
+                    shard_idx,
+                    dtype,
+                    shape,
+                    data_start,
+                    data_end,
+                });
+                tensors.insert(name.clone(), idx);
             }
 
             shards.push(mmap);
@@ -191,6 +186,7 @@ impl SafetensorsStore {
 
         Ok(Self {
             shards,
+            entries,
             tensors,
             gguf_meta,
         })
@@ -201,15 +197,36 @@ impl SafetensorsStore {
         &self.gguf_meta
     }
 
-    /// Look up a tensor by exact name.
-    pub fn get(&self, name: &str) -> Option<TensorView<'_>> {
-        let entry = self.tensors.get(name)?;
+    /// Resolve a tensor name to an O(1) handle.
+    pub fn resolve(&self, name: &str) -> Option<TensorHandle> {
+        self.tensors.get(name).copied().map(TensorHandle)
+    }
+
+    /// Resolve the first matching candidate tensor name to an O(1) handle.
+    pub fn resolve_any(&self, candidates: &[&str]) -> Option<TensorHandle> {
+        for &c in candidates {
+            if let Some(&idx) = self.tensors.get(c) {
+                return Some(TensorHandle(idx));
+            }
+        }
+        None
+    }
+
+    /// Borrow a `TensorView` directly from a pre-resolved `TensorHandle` in O(1).
+    #[inline]
+    pub fn view(&self, handle: TensorHandle) -> TensorView<'_> {
+        let entry = &self.entries[handle.0];
         let data = &self.shards[entry.shard_idx].as_slice()[entry.data_start..entry.data_end];
-        Some(TensorView {
+        TensorView {
             data,
             dtype: entry.dtype,
             shape: &entry.shape,
-        })
+        }
+    }
+
+    /// Look up a tensor by exact name.
+    pub fn get(&self, name: &str) -> Option<TensorView<'_>> {
+        self.resolve(name).map(|h| self.view(h))
     }
 
     /// Look up a tensor trying a list of candidate names in order.

@@ -41,6 +41,13 @@ impl Backend {
         match self.device {
             Device::Cpu => {
                 let simd_name = match self.cpu.simd {
+                    SimdLevel::Avx512Vnni => {
+                        if self.cpu.has_f16c {
+                            "AVX-512 VNNI+F16C"
+                        } else {
+                            "AVX-512 VNNI"
+                        }
+                    }
                     SimdLevel::Avx2Fma => {
                         if self.cpu.has_f16c {
                             "AVX2+FMA+F16C"
@@ -48,12 +55,22 @@ impl Backend {
                             "AVX2+FMA"
                         }
                     }
+                    SimdLevel::NeonDotProd => "NEON+dotprod",
                     SimdLevel::Neon => "NEON",
                     SimdLevel::Scalar => "Scalar",
                 };
                 format!("CPU ({simd_name}, {} threads)", self.cpu.pool.num_threads())
             }
-            Device::Cuda(id) => format!("CUDA (device {id})"),
+            Device::Cuda(id) => {
+                if let Some((gpu_l, tot_l, lm_gpu)) =
+                    self.cuda.as_ref().and_then(CudaBackend::decoder_offload_summary)
+                {
+                    let lm_s = if lm_gpu { "+lm_head" } else { "cpu lm_head" };
+                    format!("CUDA (device {id}, {gpu_l}/{tot_l} layers {lm_s} in VRAM)")
+                } else {
+                    format!("CUDA (device {id})")
+                }
+            }
         }
     }
 

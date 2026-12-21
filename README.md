@@ -21,10 +21,10 @@ cargo build --release
 
 ### Build (CUDA GPU)
 
-Requires `nvcc` (CUDA Toolkit). Optionally set `CUDA_ARCH` (default `sm_80`) and `CUDA_PATH` (default `/usr/local/cuda`):
+Requires `nvcc` (CUDA Toolkit). Automatically detects your GPU architecture via `nvidia-smi` (or builds a portable Turing/Ampere/Ada/Hopper fatbin); optionally override `CUDA_ARCH` and `CUDA_PATH` (default `/usr/local/cuda`):
 
 ```bash
-CUDA_ARCH=sm_89 cargo build --release --features cuda
+cargo build --release --features cuda
 ```
 
 ### One-line CLI Inference

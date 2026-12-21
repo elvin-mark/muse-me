@@ -163,6 +163,8 @@ fn cmd_run(args: &[String]) -> Result<()> {
 
     let mut session = model.new_session(1024);
     let gen_start = Instant::now();
+    let mut first_token_at: Option<Instant> = None;
+    let prompt_token_count: usize;
     let mut stdout = io::stdout();
 
     let gen = if let Some(img_path) = image_path {
@@ -184,6 +186,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
             .unwrap_or(("", eff_prompt.as_str()));
         let pre_ids = tok.encode(pre_s);
         let suf_ids = tok.encode(suf_s);
+        prompt_token_count = pre_ids.len() + mm_tokens + suf_ids.len();
         model.generate_multimodal(
             &mut session,
             &pre_ids,
@@ -194,6 +197,9 @@ fn cmd_run(args: &[String]) -> Result<()> {
             &params,
             &stop_tokens,
             |tid| {
+                if first_token_at.is_none() {
+                    first_token_at = Some(Instant::now());
+                }
                 let _ = write!(stdout, "{}", tok.decode_token(tid));
                 let _ = stdout.flush();
                 true
@@ -206,6 +212,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
             format_chat_template(&[("user".into(), prompt)], true)
         };
         let prompt_ids = tok.encode(&eff_prompt);
+        prompt_token_count = prompt_ids.len();
         model.generate_from_tokens(
             &mut session,
             &prompt_ids,
@@ -213,6 +220,9 @@ fn cmd_run(args: &[String]) -> Result<()> {
             &params,
             &stop_tokens,
             |tid| {
+                if first_token_at.is_none() {
+                    first_token_at = Some(Instant::now());
+                }
                 let _ = write!(stdout, "{}", tok.decode_token(tid));
                 let _ = stdout.flush();
                 true
@@ -220,13 +230,30 @@ fn cmd_run(args: &[String]) -> Result<()> {
         )?
     };
     println!();
-    let dt = gen_start.elapsed().as_secs_f64();
-    eprintln!(
-        "[generated {} tokens in {:.2}s ({:.2} tok/s)]",
-        gen.len(),
-        dt,
-        if dt > 0.0 { gen.len() as f64 / dt } else { 0.0 }
-    );
+    let total_dt = gen_start.elapsed().as_secs_f64();
+    if let Some(t_first) = first_token_at {
+        let prefill_dt = t_first.duration_since(gen_start).as_secs_f64();
+        let decode_dt = t_first.elapsed().as_secs_f64();
+        let decode_tokens = gen.len().saturating_sub(1);
+        let prefill_tps = if prefill_dt > 0.0 {
+            prompt_token_count as f64 / prefill_dt
+        } else {
+            0.0
+        };
+        let decode_tps = if decode_dt > 0.0 && decode_tokens > 0 {
+            decode_tokens as f64 / decode_dt
+        } else if total_dt > 0.0 {
+            gen.len() as f64 / total_dt
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[prefill: {} tokens in {:.2}s ({:.2} tok/s) | decode: {} tokens in {:.2}s ({:.2} tok/s)]",
+            prompt_token_count, prefill_dt, prefill_tps, gen.len(), decode_dt, decode_tps
+        );
+    } else {
+        eprintln!("[generated 0 tokens in {:.2}s]", total_dt);
+    }
     Ok(())
 }
 
