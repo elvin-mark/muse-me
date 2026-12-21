@@ -314,6 +314,9 @@ pub fn map_gguf_tensor_name(name: &str) -> Option<String> {
         "v.patch_embd.weight" => {
             return Some("model.vision_tower.patch_embedder.patch_embedding.weight".into())
         }
+        "v.patch_embd.weight.1" => {
+            return Some("model.vision_tower.patch_embedder.patch_embedding.weight.1".into())
+        }
         "v.position_embd.weight" => {
             return Some("model.vision_tower.patch_embedder.position_embedding_table.weight".into())
         }
@@ -322,7 +325,8 @@ pub fn map_gguf_tensor_name(name: &str) -> Option<String> {
         "v.post_ln.weight" => return Some("model.vision_tower.ln_post.weight".into()),
         "v.post_ln.bias" => return Some("model.vision_tower.ln_post.bias".into()),
         "mm.0.weight" | "mm.fc1.weight" => return Some("model.vision_adapter.fc1.weight".into()),
-        "mm.2.weight" | "mm.fc2.weight" => return Some("model.vision_adapter.fc2.weight".into()),
+        "mm.1.weight" | "mm.fc2.weight" => return Some("model.vision_adapter.fc2.weight".into()),
+        "mm.2.weight" => return Some("model.vision_adapter.fc2.weight".into()),
         "mm.proj.weight" | "mm.vision_projection.weight" => {
             return Some("model.vision_projection.weight".into())
         }
@@ -537,7 +541,7 @@ pub fn config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<MuseGlimmer
             "clip.vision.feed_forward_length",
             "muse.vision.intermediate_size",
         )
-        .unwrap_or(6144);
+        .unwrap_or(8960);
         let v_layers =
             vget_u("clip.vision.block_count", "muse.vision.num_hidden_layers").unwrap_or(50);
         let v_heads = vget_u(
@@ -548,9 +552,14 @@ pub fn config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<MuseGlimmer
         let patch_size = vget_u("clip.vision.patch_size", "muse.vision.patch_size").unwrap_or(14);
         let patch_temporal =
             vget_u("muse.vision.patch_temporal", "clip.vision.patch_temporal").unwrap_or(2);
-        let merge_size = vget_u("muse.vision.merge_size", "clip.vision.merge_size").unwrap_or(2);
+        let merge_size = meta
+            .get("clip.vision.spatial_merge_size")
+            .or_else(|| meta.get("muse.vision.merge_size"))
+            .or_else(|| meta.get("clip.vision.merge_size"))
+            .and_then(GgufValue::as_usize)
+            .unwrap_or(2);
         let pos_h =
-            vget_u("muse.vision.pos_emb_height", "clip.vision.pos_emb_height").unwrap_or(24);
+            vget_u("muse.vision.pos_emb_height", "clip.vision.pos_emb_height").unwrap_or(32);
         let pos_w =
             vget_u("muse.vision.pos_emb_width", "clip.vision.pos_emb_width").unwrap_or(pos_h);
         let ln_eps = vget_f(

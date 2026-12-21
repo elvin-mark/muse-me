@@ -4,7 +4,7 @@ use crate::config::{MuseGlimmerConfig, VisionConfig, VisionLayerType};
 use crate::error::{Error, Result};
 use crate::kernels::{scalar, Backend};
 use crate::safetensors::SafetensorsStore;
-use crate::tensor::TensorView;
+use crate::tensor::{DType, TensorView};
 
 struct VisionLayerBiasNorms {
     norm1_w: Vec<f32>,
@@ -22,6 +22,10 @@ struct VisionLayerBiasNorms {
 /// Loaded Muse-Glimmer vision encoder state (pre-materialized 1D norms/biases + pos table).
 pub struct VisionEncoder {
     pos_table: Vec<f32>,
+    pos_side: usize,
+    /// Pre-merged 2D F32 patch embedding bytes `[v_hidden, patch_dim]` when loaded from
+    /// 4D/split temporal GGUF tensors (`v.patch_embd.weight` + `v.patch_embd.weight.1`).
+    merged_patch_embd: Option<(Vec<u8>, [usize; 2])>,
     ln_pre_w: Vec<f32>,
     ln_pre_b: Vec<f32>,
     ln_post_w: Vec<f32>,
@@ -32,8 +36,56 @@ pub struct VisionEncoder {
 impl VisionEncoder {
     /// Load 1D vision norms, biases, and positional embedding table from `store`.
     pub fn load(vcfg: &VisionConfig, store: &SafetensorsStore) -> Result<Self> {
-        let pos_table = get_vision_tensor(store, "patch_embedder.position_embedding_table.weight")?
-            .to_f32_vec();
+        let pos_tensor = get_vision_tensor(store, "patch_embedder.position_embedding_table.weight")?;
+        let pos_rows = pos_tensor.shape[0];
+        let pos_side = if pos_rows == vcfg.pos_emb_height * vcfg.pos_emb_width {
+            vcfg.pos_emb_height
+        } else {
+            let side = (pos_rows as f64).sqrt().round() as usize;
+            if side * side == pos_rows {
+                side
+            } else {
+                vcfg.pos_emb_height
+            }
+        };
+        let pos_table = pos_tensor.to_f32_vec();
+
+        // Handle 4D/split temporal patch embeddings (e.g. llama.cpp mmproj `v.patch_embd.weight`
+        // + `v.patch_embd.weight.1` with shape `[v_hidden, 3, ps, ps]`).
+        let w_pe0 = get_vision_tensor(store, "patch_embedder.patch_embedding.weight")?;
+        let w_pe1 = try_vision_tensor(store, "patch_embedder.patch_embedding.weight.1");
+        let merged_patch_embd = if w_pe0.shape.len() > 2 || w_pe1.is_some() {
+            let v_hidden = w_pe0.shape[0];
+            let frame_dim: usize = w_pe0.shape[1..].iter().product();
+            let f0 = w_pe0.to_f32_vec();
+            let (patch_dim, merged_f32) = if let Some(t1) = w_pe1 {
+                let f1 = t1.to_f32_vec();
+                let frame_dim1: usize = t1.shape[1..].iter().product();
+                if t1.shape[0] != v_hidden || frame_dim1 != frame_dim {
+                    return Err(Error::Model(format!(
+                        "mismatched split patch_embd shapes: {:?} vs {:?}",
+                        w_pe0.shape, t1.shape
+                    )));
+                }
+                let pdim = frame_dim * 2;
+                let mut out = Vec::with_capacity(v_hidden * pdim);
+                for o in 0..v_hidden {
+                    out.extend_from_slice(&f0[o * frame_dim..(o + 1) * frame_dim]);
+                    out.extend_from_slice(&f1[o * frame_dim..(o + 1) * frame_dim]);
+                }
+                (pdim, out)
+            } else {
+                (frame_dim, f0)
+            };
+            let mut bytes = Vec::with_capacity(merged_f32.len() * 4);
+            for v in merged_f32 {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            Some((bytes, [v_hidden, patch_dim]))
+        } else {
+            None
+        };
+
         let ln_pre_w = get_vision_tensor(store, "ln_pre.weight")?.to_f32_vec();
         let ln_pre_b = get_vision_tensor(store, "ln_pre.bias")?.to_f32_vec();
         let ln_post_w = get_vision_tensor(store, "ln_post.weight")?.to_f32_vec();
@@ -65,6 +117,8 @@ impl VisionEncoder {
 
         Ok(Self {
             pos_table,
+            pos_side,
+            merged_patch_embd,
             ln_pre_w,
             ln_pre_b,
             ln_post_w,
@@ -93,13 +147,21 @@ impl VisionEncoder {
             return Err(Error::Model("empty grid_thw".into()));
         }
 
-        let w_pe = get_vision_tensor(store, "patch_embedder.patch_embedding.weight")?;
+        let w_pe = if let Some((ref bytes, ref shape)) = self.merged_patch_embd {
+            TensorView {
+                data: bytes.as_slice(),
+                dtype: DType::F32,
+                shape: shape.as_slice(),
+            }
+        } else {
+            get_vision_tensor(store, "patch_embedder.patch_embedding.weight")?
+        };
         let v_hidden = w_pe.shape[0];
         let patch_dim = w_pe.shape[1];
         let merge_size = vcfg.merge_size;
         let v_num_heads = vcfg.num_attention_heads;
         let v_head_dim = v_hidden / v_num_heads;
-        let pos_side = vcfg.pos_emb_height;
+        let pos_side = self.pos_side;
 
         let mut total_patches = 0usize;
         let mut total_frames = 0usize;

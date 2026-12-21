@@ -45,7 +45,8 @@ fn print_usage() {
            muse-me quantize --input <HF_DIR> --output <OUT_DIR> --dtype <q8_0|q4_0>\n\
            muse-me verify   --model <DIR> --mode <MODE> [OPTIONS]\n\n\
          COMMON OPTIONS:\n\
-           --model <DIR>          Path to HuggingFace model directory (config.json + *.safetensors)\n\
+           --model <DIR|FILE>     Path to model directory (safetensors/muse/gguf) or .gguf file\n\
+           --mmproj <FILE>        Optional mmproj .gguf file for multimodal vision support\n\
            --device <cpu|cuda:N>  Execution device (default: cpu)\n\
            --threads <N>          CPU worker threads (default: auto)\n\
            --max-tokens <N>       Maximum new tokens to generate (default: 128)\n\
@@ -85,6 +86,7 @@ fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
 
 fn cmd_run(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
     let mut prompt = String::new();
     let mut image_path: Option<PathBuf> = None;
     let mut device = Device::Cpu;
@@ -97,6 +99,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--model" | "-m" => model_dir = Some(PathBuf::from(next_arg(args, &mut i, "--model")?)),
+            "--mmproj" => mmproj_path = Some(PathBuf::from(next_arg(args, &mut i, "--mmproj")?)),
             "--prompt" | "-p" => prompt = next_arg(args, &mut i, "--prompt")?.to_string(),
             "--image" | "-i" => {
                 image_path = Some(PathBuf::from(next_arg(args, &mut i, "--image")?))
@@ -145,15 +148,16 @@ fn cmd_run(args: &[String]) -> Result<()> {
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
     let t0 = Instant::now();
-    let model = MuseGlimmerModel::load(&model_dir, device, threads)?;
+    let model = MuseGlimmerModel::load_with_mmproj(&model_dir, mmproj_path.as_deref(), device, threads)?;
     let tok = model
         .tokenizer
         .as_ref()
         .ok_or_else(|| Error::Tokenizer("tokenizer.json not found in model directory".into()))?;
     eprintln!(
-        "Loaded model in {:.2}s on {}",
+        "Loaded model in {:.2}s on {} (vision: {})",
         t0.elapsed().as_secs_f64(),
-        model.backend.describe()
+        model.backend.describe(),
+        if model.vision.is_some() { "enabled" } else { "none" }
     );
 
     let mut stop_tokens = Vec::new();
@@ -259,6 +263,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
 
 fn cmd_repl(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
     let mut device = Device::Cpu;
     let mut threads = 0usize;
     let mut max_tokens = 256usize;
@@ -271,6 +276,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--model" | "-m" => model_dir = Some(PathBuf::from(next_arg(args, &mut i, "--model")?)),
+            "--mmproj" => mmproj_path = Some(PathBuf::from(next_arg(args, &mut i, "--mmproj")?)),
             "--device" => device = parse_device(next_arg(args, &mut i, "--device")?)?,
             "--threads" => {
                 threads = next_arg(args, &mut i, "--threads")?
@@ -293,7 +299,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
-    let model = MuseGlimmerModel::load(&model_dir, device, threads)?;
+    let model = MuseGlimmerModel::load_with_mmproj(&model_dir, mmproj_path.as_deref(), device, threads)?;
     let tok = model
         .tokenizer
         .as_ref()
@@ -309,8 +315,9 @@ fn cmd_repl(args: &[String]) -> Result<()> {
     let mut first_turn = true;
 
     println!(
-        "muse-me REPL ({}) — type /help for commands, /quit to exit",
-        model.backend.describe()
+        "muse-me REPL ({}, vision: {}) — type /help for commands, /quit to exit",
+        model.backend.describe(),
+        if model.vision.is_some() { "enabled" } else { "none" }
     );
 
     let stdin = io::stdin();
@@ -407,6 +414,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
 
 fn cmd_serve(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port = 8080u16;
     let mut model_name = "Muse-Glimmer-1.5-30B".to_string();
@@ -417,6 +425,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--model" | "-m" => model_dir = Some(PathBuf::from(next_arg(args, &mut i, "--model")?)),
+            "--mmproj" => mmproj_path = Some(PathBuf::from(next_arg(args, &mut i, "--mmproj")?)),
             "--host" => host = next_arg(args, &mut i, "--host")?.to_string(),
             "--port" => {
                 port = next_arg(args, &mut i, "--port")?
@@ -436,7 +445,12 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
-    let model = Arc::new(MuseGlimmerModel::load(&model_dir, device, threads)?);
+    let model = Arc::new(MuseGlimmerModel::load_with_mmproj(
+        &model_dir,
+        mmproj_path.as_deref(),
+        device,
+        threads,
+    )?);
     server::serve(model, model_name, &host, port)
 }
 

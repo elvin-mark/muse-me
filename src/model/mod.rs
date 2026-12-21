@@ -64,7 +64,18 @@ impl MuseGlimmerModel {
     /// Load a Muse-Glimmer model from a HuggingFace directory (`*.safetensors`),
     /// quantized `.muse` directory, or standalone/directory `.gguf` file(s).
     pub fn load(model_path: &Path, device: Device, num_threads: usize) -> Result<Self> {
-        let store = SafetensorsStore::open(model_path)?;
+        Self::load_with_mmproj(model_path, None, device, num_threads)
+    }
+
+    /// Load a Muse-Glimmer model with an optional separate `mmproj` GGUF vision projector file.
+    pub fn load_with_mmproj(
+        model_path: &Path,
+        mmproj_path: Option<&Path>,
+        device: Device,
+        num_threads: usize,
+    ) -> Result<Self> {
+        let extra: Vec<&Path> = mmproj_path.into_iter().collect();
+        let store = SafetensorsStore::open_with_extra(model_path, &extra)?;
         let base_dir = if model_path.is_dir() {
             model_path
         } else {
