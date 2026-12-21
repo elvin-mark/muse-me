@@ -1,6 +1,6 @@
 # Architecture & Muse-Glimmer-1.5-30B Mapping
 
-`muse-me` is structured as a zero-dependency Rust crate (`src/lib.rs` + `src/main.rs`) specialized for `meta-models/Muse-Glimmer-1.5-30B`.
+`muse-me` is structured as a zero-dependency Rust crate (`src/lib.rs` + `src/main.rs`) specialized for `meta-models/Muse-Glimmer-1.5-30B`. For the full mathematical specification of the model (equations, dimensions, RoPE/NoPE, ViT-G/14 vision pipeline, quantization math, and roofline analysis), see [Muse-Glimmer-1.5-30B Mathematical Architecture Reference](model_architecture.md).
 
 ## Module Overview
 

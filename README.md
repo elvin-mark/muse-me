@@ -85,7 +85,8 @@ python3 scripts/make_dummy_model.py --out ./dummy-muse --format all
 
 ## Documentation
 
-- [Architecture & Model Mapping](docs/architecture.md)
+- [Muse-Glimmer-1.5-30B Mathematical Architecture Reference](docs/model_architecture.md)
+- [Engine Architecture & Module Mapping](docs/architecture.md)
 - [CPU SIMD & CUDA Compute Kernels](docs/kernels.md)
 - [CLI, REPL & OpenAI HTTP API](docs/api_and_cli.md)
 - [Cross-Verification Guide](docs/verification.md)
