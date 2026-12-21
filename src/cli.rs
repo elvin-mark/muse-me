@@ -166,14 +166,22 @@ fn cmd_run(args: &[String]) -> Result<()> {
     }
 
     let mut session = model.new_session(1024);
-    let gen_start = Instant::now();
     let mut first_token_at: Option<Instant> = None;
     let prompt_token_count: usize;
     let mut stdout = io::stdout();
 
-    let gen = if let Some(img_path) = image_path {
+    let (gen, gen_start) = if let Some(img_path) = image_path {
+        let vis_t0 = Instant::now();
         let img = RgbImage::from_file(&img_path)?;
         let (mm_embeds, mm_tokens) = model.encode_image_rgb(&img.data, img.width, img.height)?;
+        eprintln!(
+            "[vision: {}x{} -> {} tokens in {:.2}s]",
+            img.width,
+            img.height,
+            mm_tokens,
+            vis_t0.elapsed().as_secs_f64()
+        );
+        let gen_start = Instant::now();
         let eff_prompt = if raw {
             prompt.clone()
         } else {
@@ -191,7 +199,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
         let pre_ids = tok.encode(pre_s);
         let suf_ids = tok.encode(suf_s);
         prompt_token_count = pre_ids.len() + mm_tokens + suf_ids.len();
-        model.generate_multimodal(
+        let gen = model.generate_multimodal(
             &mut session,
             &pre_ids,
             &mm_embeds,
@@ -208,8 +216,10 @@ fn cmd_run(args: &[String]) -> Result<()> {
                 let _ = stdout.flush();
                 true
             },
-        )?
+        )?;
+        (gen, gen_start)
     } else {
+        let gen_start = Instant::now();
         let eff_prompt = if raw {
             prompt.clone()
         } else {
@@ -217,7 +227,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
         };
         let prompt_ids = tok.encode(&eff_prompt);
         prompt_token_count = prompt_ids.len();
-        model.generate_from_tokens(
+        let gen = model.generate_from_tokens(
             &mut session,
             &prompt_ids,
             max_tokens,
@@ -231,7 +241,8 @@ fn cmd_run(args: &[String]) -> Result<()> {
                 let _ = stdout.flush();
                 true
             },
-        )?
+        )?;
+        (gen, gen_start)
     };
     println!();
     let total_dt = gen_start.elapsed().as_secs_f64();

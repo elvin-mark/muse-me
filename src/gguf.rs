@@ -595,6 +595,17 @@ pub fn config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<MuseGlimmer
                 .collect()
         };
 
+        // llama.cpp's `conversion/muse_glimmer.py` unpermutes vision `q_proj`/`k_proj`
+        // (weights & biases) to interleaved `(2j, 2j+1)` RoPE (`LLAMA_ROPE_TYPE_NORM`).
+        let vision_rope_interleaved = meta
+            .get("clip.vision.projector_type")
+            .and_then(GgufValue::as_str)
+            .is_some_and(|s| s.starts_with("muse-glimmer"))
+            || meta
+                .get("general.type")
+                .and_then(GgufValue::as_str)
+                == Some("mmproj");
+
         Some(VisionConfig {
             hidden_size: v_hidden,
             intermediate_size: v_inter,
@@ -610,6 +621,7 @@ pub fn config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<MuseGlimmer
             layer_types: v_layer_types,
             max_image_tokens: 4096,
             max_video_frame_tokens: 256,
+            rope_interleaved: vision_rope_interleaved,
         })
     } else {
         None

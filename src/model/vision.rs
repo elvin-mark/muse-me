@@ -356,7 +356,6 @@ impl VisionEncoder {
         let mut v_buf = vec![0.0f32; total_patches * v_hidden];
         let mut attn_buf = vec![0.0f32; total_patches * v_hidden];
         let mut mlp_buf = vec![0.0f32; total_patches * v_inter];
-        let mut scores_buf = vec![0.0f32; total_patches];
         let v_attn_scale = 1.0f32 / (v_head_dim as f32).sqrt();
 
         // 6. Vision encoder layers
@@ -416,6 +415,7 @@ impl VisionEncoder {
                     srow,
                     v_num_heads,
                     v_head_dim,
+                    vcfg.rope_interleaved,
                 );
                 vision_apply_rope(
                     &mut k_buf[i * v_hidden..(i + 1) * v_hidden],
@@ -423,6 +423,7 @@ impl VisionEncoder {
                     srow,
                     v_num_heads,
                     v_head_dim,
+                    vcfg.rope_interleaved,
                 );
             }
 
@@ -431,25 +432,41 @@ impl VisionEncoder {
             } else {
                 &cu_window_seqlens
             };
-            for seg in cu.windows(2) {
-                let seg_start = seg[0];
-                let seg_len = seg[1] - seg_start;
-                if seg_len == 0 {
-                    continue;
-                }
-                vision_segment_attention(
-                    backend,
+            let ran_on_cuda = if let Some(ref cuda) = backend.cuda {
+                cuda.vision_attention(
                     &mut attn_buf,
                     &q_buf,
                     &k_buf,
                     &v_buf,
-                    seg_start,
-                    seg_len,
+                    cu,
                     v_num_heads,
                     v_head_dim,
                     v_attn_scale,
-                    &mut scores_buf[..seg_len],
-                );
+                )
+                .is_ok()
+            } else {
+                false
+            };
+            if !ran_on_cuda {
+                for seg in cu.windows(2) {
+                    let seg_start = seg[0];
+                    let seg_len = seg[1] - seg_start;
+                    if seg_len == 0 {
+                        continue;
+                    }
+                    vision_segment_attention(
+                        backend,
+                        &mut attn_buf,
+                        &q_buf,
+                        &k_buf,
+                        &v_buf,
+                        seg_start,
+                        seg_len,
+                        v_num_heads,
+                        v_head_dim,
+                        v_attn_scale,
+                    );
+                }
             }
 
             backend.gemm(
@@ -749,15 +766,30 @@ fn vision_apply_rope(
     sin_row: &[f32],
     num_heads: usize,
     head_dim: usize,
+    interleaved: bool,
 ) {
     let half = head_dim / 2;
-    for h in 0..num_heads {
-        let vh = &mut vec[h * head_dim..(h + 1) * head_dim];
-        for j in 0..half {
-            let x0 = vh[j];
-            let x1 = vh[j + half];
-            vh[j] = x0 * cos_row[j] - x1 * sin_row[j];
-            vh[j + half] = x1 * cos_row[j + half] + x0 * sin_row[j + half];
+    if interleaved {
+        for h in 0..num_heads {
+            let vh = &mut vec[h * head_dim..(h + 1) * head_dim];
+            for k in 0..half {
+                let x0 = vh[2 * k];
+                let x1 = vh[2 * k + 1];
+                let c = cos_row[k];
+                let s = sin_row[k];
+                vh[2 * k] = x0 * c - x1 * s;
+                vh[2 * k + 1] = x1 * c + x0 * s;
+            }
+        }
+    } else {
+        for h in 0..num_heads {
+            let vh = &mut vec[h * head_dim..(h + 1) * head_dim];
+            for j in 0..half {
+                let x0 = vh[j];
+                let x1 = vh[j + half];
+                vh[j] = x0 * cos_row[j] - x1 * sin_row[j];
+                vh[j + half] = x1 * cos_row[j + half] + x0 * sin_row[j + half];
+            }
         }
     }
 }
@@ -774,29 +806,39 @@ fn vision_segment_attention(
     num_heads: usize,
     head_dim: usize,
     scale: f32,
-    scores: &mut [f32],
 ) {
     let dim = num_heads * head_dim;
-    for h in 0..num_heads {
-        let h_off = h * head_dim;
-        for i in 0..seg_len {
-            let qi = &q[(seg_start + i) * dim + h_off..(seg_start + i) * dim + h_off + head_dim];
-            for j in 0..seg_len {
-                let kj =
-                    &k[(seg_start + j) * dim + h_off..(seg_start + j) * dim + h_off + head_dim];
-                scores[j] = backend.dot_f32(qi, kj) * scale;
-            }
-            scalar::softmax_inplace(scores);
-            let oi =
-                &mut out[(seg_start + i) * dim + h_off..(seg_start + i) * dim + h_off + head_dim];
-            oi.fill(0.0);
-            for j in 0..seg_len {
-                let vj =
-                    &v[(seg_start + j) * dim + h_off..(seg_start + j) * dim + h_off + head_dim];
-                backend.axpy_f32(oi, vj, scores[j]);
+    let out_seg = &mut out[seg_start * dim..(seg_start + seg_len) * dim];
+    let out_ptr = out_seg.as_mut_ptr() as usize;
+    backend.cpu.pool.parallel_for(seg_len, |row_start, row_end| {
+        let mut scores = vec![0.0f32; seg_len];
+        for i in row_start..row_end {
+            for h in 0..num_heads {
+                let h_off = h * head_dim;
+                let qi =
+                    &q[(seg_start + i) * dim + h_off..(seg_start + i) * dim + h_off + head_dim];
+                for j in 0..seg_len {
+                    let kj =
+                        &k[(seg_start + j) * dim + h_off..(seg_start + j) * dim + h_off + head_dim];
+                    scores[j] = backend.dot_f32(qi, kj) * scale;
+                }
+                scalar::softmax_inplace(&mut scores);
+                // SAFETY: each chunk owns rows `row_start..row_end` exclusively within `out_seg`.
+                let oi = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (out_ptr as *mut f32).add(i * dim + h_off),
+                        head_dim,
+                    )
+                };
+                oi.fill(0.0);
+                for j in 0..seg_len {
+                    let vj =
+                        &v[(seg_start + j) * dim + h_off..(seg_start + j) * dim + h_off + head_dim];
+                    backend.axpy_f32(oi, vj, scores[j]);
+                }
             }
         }
-    }
+    });
 }
 
 /// Aspect-ratio-preserving resize target dimensions divisible by `unit_patch`.

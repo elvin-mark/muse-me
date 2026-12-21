@@ -207,6 +207,17 @@ mod ffi {
             output_multiplier: f32,
             softcap: f32,
         ) -> i32;
+        pub fn muse_cuda_vision_attention(
+            d_out: *mut f32,
+            d_q: *const f32,
+            d_k: *const f32,
+            d_v: *const f32,
+            seg_start: i32,
+            seg_len: i32,
+            num_heads: i32,
+            head_dim: i32,
+            scale: f32,
+        ) -> i32;
     }
 }
 
@@ -640,6 +651,10 @@ struct CudaState {
     d_x: CudaBuf,
     d_out: CudaBuf,
     d_bias: CudaBuf,
+    d_vq: CudaBuf,
+    d_vk: CudaBuf,
+    d_vv: CudaBuf,
+    d_vout: CudaBuf,
     decoder: Option<GpuDecoderPlan>,
 }
 
@@ -662,6 +677,10 @@ impl CudaBackend {
             d_x: CudaBuf::alloc(4 * 1024 * 1024)?,
             d_out: CudaBuf::alloc(4 * 1024 * 1024)?,
             d_bias: CudaBuf::alloc(64 * 1024)?,
+            d_vq: CudaBuf::alloc(1)?,
+            d_vk: CudaBuf::alloc(1)?,
+            d_vv: CudaBuf::alloc(1)?,
+            d_vout: CudaBuf::alloc(1)?,
             decoder: None,
         };
         Ok(Self {
@@ -1321,6 +1340,86 @@ impl CudaBackend {
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out_bytes_len) };
         st.d_out.copy_to_host(out_bytes)?;
         Ok(())
+    }
+
+    /// Execute bidirectional multi-head self-attention across all segments `cu_seqlens` on CUDA.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_attention(
+        &self,
+        out: &mut [f32],
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        cu_seqlens: &[usize],
+        num_heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if head_dim > 128 {
+            return Err(Error::Cuda("vision_attention head_dim > 128".into()));
+        }
+        let mut st = self.state.lock().expect("CUDA state mutex poisoned");
+        let nbytes = std::mem::size_of_val(q);
+        st.d_vq.ensure(nbytes)?;
+        st.d_vk.ensure(nbytes)?;
+        st.d_vv.ensure(nbytes)?;
+        st.d_vout.ensure(nbytes)?;
+
+        let q_bytes = unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, nbytes) };
+        let k_bytes = unsafe { std::slice::from_raw_parts(k.as_ptr() as *const u8, nbytes) };
+        let v_bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, nbytes) };
+        st.d_vq.copy_from_host(q_bytes)?;
+        st.d_vk.copy_from_host(k_bytes)?;
+        st.d_vv.copy_from_host(v_bytes)?;
+
+        for seg in cu_seqlens.windows(2) {
+            let seg_start = seg[0];
+            let seg_len = seg[1] - seg_start;
+            if seg_len == 0 {
+                continue;
+            }
+            let rc = unsafe {
+                ffi::muse_cuda_vision_attention(
+                    st.d_vout.as_f32_ptr(),
+                    st.d_vq.as_f32_ptr(),
+                    st.d_vk.as_f32_ptr(),
+                    st.d_vv.as_f32_ptr(),
+                    seg_start as i32,
+                    seg_len as i32,
+                    num_heads as i32,
+                    head_dim as i32,
+                    scale,
+                )
+            };
+            if rc != 0 {
+                return Err(Error::Cuda("muse_cuda_vision_attention launch failed".into()));
+            }
+        }
+        let sync_rc = unsafe { ffi::muse_cuda_sync() };
+        if sync_rc != 0 {
+            return Err(Error::Cuda("muse_cuda_vision_attention sync failed".into()));
+        }
+        let out_bytes =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, nbytes) };
+        st.d_vout.copy_to_host(out_bytes)?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn vision_attention(
+        &self,
+        _out: &mut [f32],
+        _q: &[f32],
+        _k: &[f32],
+        _v: &[f32],
+        _cu_seqlens: &[usize],
+        _num_heads: usize,
+        _head_dim: usize,
+        _scale: f32,
+    ) -> Result<()> {
+        Err(Error::Cuda("CUDA feature not enabled".into()))
     }
 
     #[cfg(not(feature = "cuda"))]

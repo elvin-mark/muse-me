@@ -2139,9 +2139,107 @@ int muse_cuda_vec_scale(float *d_dst, float scale, int n) {
     return 0;
 }
 
+// Online-softmax bidirectional multi-head self-attention for vision segments.
+// 1 warp (32 lanes) per (query_idx, head_idx), 4 warps per block.
+__global__ void kernel_vision_attn(
+    float *__restrict__ out,
+    const float *__restrict__ q,
+    const float *__restrict__ k,
+    const float *__restrict__ v,
+    int seg_start,
+    int seg_len,
+    int num_heads,
+    int head_dim,
+    float scale
+) {
+    int lane = threadIdx.x;       // 0..31
+    int warp_id = threadIdx.y;    // 0..3
+    int i = blockIdx.x * blockDim.y + warp_id;
+    int h = blockIdx.y;
+    if (i >= seg_len || h >= num_heads) return;
+
+    const int dim = num_heads * head_dim;
+    const int h_off = h * head_dim;
+    const float *qi = q + static_cast<size_t>(seg_start + i) * dim + h_off;
+    float *oi = out + static_cast<size_t>(seg_start + i) * dim + h_off;
+
+    // Fast register path for head_dim <= 128 (ViT-G/14 uses head_dim = 96).
+    float q_reg[4];
+    float acc[4];
+    int n_reg = 0;
+    for (int d = lane; d < head_dim; d += 32) {
+        if (n_reg < 4) {
+            q_reg[n_reg] = qi[d];
+            acc[n_reg] = 0.0f;
+            n_reg++;
+        }
+    }
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    for (int j = 0; j < seg_len; ++j) {
+        const float *kj = k + static_cast<size_t>(seg_start + j) * dim + h_off;
+        const float *vj = v + static_cast<size_t>(seg_start + j) * dim + h_off;
+        float dot = 0.0f;
+        int r = 0;
+        for (int d = lane; d < head_dim; d += 32) {
+            float qv = (r < 4) ? q_reg[r++] : qi[d];
+            dot += qv * kj[d];
+        }
+        dot = warp_reduce_sum(dot) * scale;
+        float score = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+        float new_max = fmaxf(m_max, score);
+        float alpha = expf(m_max - new_max);
+        float p = expf(score - new_max);
+        l_sum = l_sum * alpha + p;
+        m_max = new_max;
+
+        r = 0;
+        for (int d = lane; d < head_dim; d += 32) {
+            if (r < 4) {
+                acc[r] = acc[r] * alpha + p * vj[d];
+                r++;
+            }
+        }
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    int r = 0;
+    for (int d = lane; d < head_dim; d += 32) {
+        if (r < 4) {
+            oi[d] = acc[r] * inv_l;
+            r++;
+        }
+    }
+}
+
 int muse_cuda_logit_softcap(float *d_logits, int n, float output_multiplier, float softcap) {
     int blocks = (n + 255) / 256;
     kernel_logit_softcap<<<blocks, 256, 0, g_stream>>>(d_logits, n, output_multiplier, softcap);
+    return 0;
+}
+
+int muse_cuda_vision_attention(
+    float *d_out,
+    const float *d_q,
+    const float *d_k,
+    const float *d_v,
+    int seg_start,
+    int seg_len,
+    int num_heads,
+    int head_dim,
+    float scale
+) {
+    if (seg_len <= 0 || num_heads <= 0 || head_dim <= 0 || head_dim > 128) {
+        return -1;
+    }
+    dim3 block(32, 4);
+    dim3 grid((seg_len + 3) / 4, num_heads);
+    kernel_vision_attn<<<grid, block, 0, g_stream>>>(
+        d_out, d_q, d_k, d_v, seg_start, seg_len, num_heads, head_dim, scale
+    );
     return 0;
 }
 

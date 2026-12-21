@@ -67,6 +67,9 @@ pub struct VisionConfig {
     pub layer_types: Vec<VisionLayerType>,
     pub max_image_tokens: usize,
     pub max_video_frame_tokens: usize,
+    /// True when loading llama.cpp `mmproj` GGUFs where vision `q_proj`/`k_proj`
+    /// were unpermuted to interleaved `(2j, 2j+1)` RoPE (`LLAMA_ROPE_TYPE_NORM`).
+    pub rope_interleaved: bool,
 }
 
 /// Top-level `MuseGlimmerConfig`.
@@ -385,5 +388,6 @@ fn parse_vision_config(v: &JsonValue) -> Result<VisionConfig> {
         layer_types,
         max_image_tokens,
         max_video_frame_tokens,
+        rope_interleaved: false,
     })
 }

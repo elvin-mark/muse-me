@@ -225,6 +225,19 @@ int muse_cuda_vec_add(float *d_dst, const float *d_src, int n);
 int muse_cuda_vec_scale(float *d_dst, float scale, int n);
 int muse_cuda_logit_softcap(float *d_logits, int n, float output_multiplier, float softcap);
 
+// Bidirectional multi-head self-attention for a contiguous vision segment [seg_start, seg_start + seg_len).
+int muse_cuda_vision_attention(
+    float *d_out,
+    const float *d_q,
+    const float *d_k,
+    const float *d_v,
+    int seg_start,
+    int seg_len,
+    int num_heads,
+    int head_dim,
+    float scale
+);
+
 #ifdef __cplusplus
 }
 #endif

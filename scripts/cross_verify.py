@@ -1489,22 +1489,53 @@ def export_llamacpp_mmproj_gguf(
         else:
             gguf_name = hf_name_to_gguf(hf_name)
 
+        # Match llama.cpp `conversion/muse_glimmer.py`: unpermute vision q_proj / k_proj
+        # (both weights and biases) from rotate_half (NeoX) to interleaved (NORM) RoPE.
+        is_vis_qk = ".attn.q_proj." in hf_name or ".attn.k_proj." in hf_name
+        n_vheads = vcfg.num_attention_heads
+        export_arr = arr
+        if is_vis_qk:
+            if arr.ndim == 2:
+                d1, d2 = arr.shape
+                export_arr = np.ascontiguousarray(
+                    arr.reshape(n_vheads, 2, d1 // n_vheads // 2, d2).transpose(0, 2, 1, 3).reshape(d1, d2)
+                )
+            elif arr.ndim == 1:
+                (d1,) = arr.shape
+                export_arr = np.ascontiguousarray(
+                    arr.reshape(n_vheads, 2, d1 // n_vheads // 2).transpose(0, 2, 1).reshape(d1)
+                )
+
         use_quant = (
-            arr.ndim == 2
-            and arr.shape[1] % 32 == 0
-            and arr.size >= 1024
+            export_arr.ndim == 2
+            and export_arr.shape[1] % 32 == 0
+            and export_arr.size >= 1024
             and "position_embedding_table" not in hf_name
         )
         if use_quant and quant_mode == "q8_0":
-            raw_b, deq_arr = quantize_ggml_q8_0(arr)
+            raw_b, deq_arr = quantize_ggml_q8_0(export_arr)
             ggml_type = 8
         else:
-            raw_b = arr.tobytes()
-            deq_arr = arr
+            raw_b = export_arr.tobytes()
+            deq_arr = export_arr
             ggml_type = 0
 
-        deq_sd[hf_name] = torch.from_numpy(deq_arr)
-        add_tensor(gguf_name, arr, ggml_type, raw_b)
+        # Invert permutation for HF dequant reference
+        hf_deq_arr = deq_arr
+        if is_vis_qk:
+            if deq_arr.ndim == 2:
+                d1, d2 = deq_arr.shape
+                hf_deq_arr = np.ascontiguousarray(
+                    deq_arr.reshape(n_vheads, d1 // n_vheads // 2, 2, d2).transpose(0, 2, 1, 3).reshape(d1, d2)
+                )
+            elif deq_arr.ndim == 1:
+                (d1,) = deq_arr.shape
+                hf_deq_arr = np.ascontiguousarray(
+                    deq_arr.reshape(n_vheads, d1 // n_vheads // 2, 2).transpose(0, 2, 1).reshape(d1)
+                )
+
+        deq_sd[hf_name] = torch.from_numpy(hf_deq_arr)
+        add_tensor(gguf_name, export_arr, ggml_type, raw_b)
 
     buf = bytearray()
     buf += b"GGUF"
