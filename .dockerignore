@@ -1,0 +1,19 @@
+# Build artifacts & VCS
+target/
+.git/
+.gitignore
+
+# Local test weights / media / caches
+dummy-gguf/
+*.gguf
+*.safetensors
+*.muse
+*.bin
+*.ppm
+*.bmp
+*.png
+*.jpg
+*.jpeg
+**/__pycache__/
+*.pyc
+.DS_Store
