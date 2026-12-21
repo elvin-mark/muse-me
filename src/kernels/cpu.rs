@@ -1132,6 +1132,21 @@ fn dot_row_dense(x: &[f32], w_bytes: &[u8], dtype: DType, simd: SimdLevel, has_f
 }
 
 fn detect_simd() -> (SimdLevel, bool) {
+    if let Ok(val) = std::env::var("MUSE_SIMD") {
+        let v = val.trim().to_ascii_lowercase();
+        if v == "scalar" || v == "none" || v == "0" {
+            return (SimdLevel::Scalar, false);
+        }
+        #[cfg(target_arch = "aarch64")]
+        if v == "neon" {
+            return (SimdLevel::Neon, false);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if v == "avx2" && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return (SimdLevel::Avx2Fma, std::is_x86_feature_detected!("f16c"));
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     {
         let f16c = std::is_x86_feature_detected!("f16c");
