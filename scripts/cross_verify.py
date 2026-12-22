@@ -1775,17 +1775,18 @@ def _pt_apply_neox_rope(x: torch.Tensor, positions: torch.Tensor, theta: float) 
 
 
 def _pt_grouped_conv(x: torch.Tensor, base_kernel: torch.Tensor, delta: torch.Tensor, group_size: int, kernel_size: int) -> torch.Tensor:
-    # x: [B, H], base_kernel: [K, H] (per-channel) or [G, K] (per-group), delta: [B, G*K]
+    # x: [B, H], base_kernel: [K, H] (per-channel, delta [B, K, G]) or [G, K] (per-group, delta [B, G, K])
     B, H = x.shape
     G = H // group_size
-    d = delta.view(B, G, kernel_size)
     out = torch.zeros_like(x)
     per_ch = (base_kernel.shape == (kernel_size, H))
+    d = delta.view(B, kernel_size, G) if per_ch else delta.view(B, G, kernel_size)
     for t in range(B):
         for j in range(kernel_size):
             if t >= j:
                 b = base_kernel[j] if per_ch else base_kernel[:, j].repeat_interleave(group_size)
-                coeff = b + d[t, :, j].repeat_interleave(group_size)
+                dj = d[t, j, :] if per_ch else d[t, :, j]
+                coeff = b + dj.repeat_interleave(group_size)
                 out[t] = out[t] + coeff * x[t - j]
     return out
 

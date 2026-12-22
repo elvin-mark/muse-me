@@ -1424,12 +1424,12 @@ fn apply_grouped_conv_cpu(
                 let mut sum = 0.0f32;
                 for j in 0..kernel_size {
                     if t >= j {
-                        let b = if base_per_channel {
-                            base_kernel[j * hidden_size + c]
+                        let (b, d) = if base_per_channel {
+                            (base_kernel[j * hidden_size + c], d_row[j * n_groups + g])
                         } else {
-                            base_kernel[d_off + j]
+                            (base_kernel[d_off + j], d_row[d_off + j])
                         };
-                        let coeff = b + d_row[d_off + j];
+                        let coeff = b + d;
                         sum += coeff * x[(t - j) * hidden_size + c];
                     }
                 }
@@ -1582,11 +1582,11 @@ mod tests {
         assert!((out[6] - 29.25).abs() < 1e-6);
         assert!((out[7] - 39.0).abs() < 1e-6);
 
-        // Pre+post per-channel base_kernel `[K, H]` with delta_offset=4, delta_stride=8
+        // Pre+post per-channel base_kernel `[K, H]` with `[2, K, G]` delta (delta_offset=4, delta_stride=8)
         let base_ch = [1.0f32, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
         let delta_pp = [
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // t=0: pre(4) + post(4)
-            0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, -0.25, // t=1: pre(4) + post(4)
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // t=0: pre(K=2,G=2) + post(K=2,G=2)
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, -0.25, // t=1: post j=0:[0,0], j=1:[0.5,-0.25]
         ];
         apply_grouped_conv_cpu(&mut out, &x, &base_ch, &delta_pp, 2, 4, 2, 2, true, 4, 8);
         assert_eq!(&out[0..4], &[1.0, 2.0, 3.0, 4.0]);

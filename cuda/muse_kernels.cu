@@ -2387,7 +2387,8 @@ __global__ void kernel_dflash_grouped_conv(
     int t = idx / hidden_size;
     int c = idx - t * hidden_size;
     int g = c / group_size;
-    const float *d_row = delta + static_cast<size_t>(t) * delta_stride + delta_offset + g * kernel_size;
+    int num_groups = hidden_size / group_size;
+    const float *d_row = delta + static_cast<size_t>(t) * delta_stride + delta_offset;
 
     float sum = 0.0f;
     for (int j = 0; j < kernel_size; ++j) {
@@ -2395,7 +2396,10 @@ __global__ void kernel_dflash_grouped_conv(
             float b = base_per_channel
                 ? base_kernel[static_cast<size_t>(j) * hidden_size + c]
                 : base_kernel[static_cast<size_t>(g) * kernel_size + j];
-            float coeff = b + d_row[j];
+            float d = base_per_channel
+                ? d_row[static_cast<size_t>(j) * num_groups + g]
+                : d_row[static_cast<size_t>(g) * kernel_size + j];
+            float coeff = b + d;
             sum = fmaf(coeff, x[static_cast<size_t>(t - j) * hidden_size + c], sum);
         }
     }
