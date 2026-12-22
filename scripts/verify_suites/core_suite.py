@@ -1,0 +1,470 @@
+"""Core HuggingFace F32/BF16 and .muse Q8_0/Q4_0 parity suites (text, vision, CLI, server)."""
+
+import json
+import subprocess
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .common import (
+    BIN,
+    build_synthetic_model,
+    check_close,
+    load_dequantized_muse_into_hf,
+    run_verify,
+    write_minimal_tokenizer,
+)
+
+
+def run_quantized_parity_suite(quant_dtype: str, fp32_min_cos: float):
+    print(f"\n================ CROSS-VERIFICATION ({quant_dtype.upper()}) ================")
+    cfg, hf_fp32 = build_synthetic_model(dtype=torch.float32)
+    _, hf_deq = build_synthetic_model(dtype=torch.float32)
+    tcfg = cfg.text_config
+    vcfg = cfg.vision_config
+    patch_dim = vcfg.patch_temporal * 3 * vcfg.patch_size * vcfg.patch_size
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        hf_dir = tmpdir / "hf_model"
+        quant_dir = tmpdir / f"muse_{quant_dtype}"
+        hf_fp32.save_pretrained(hf_dir, safe_serialization=True)
+        write_minimal_tokenizer(hf_dir, tcfg.vocab_size, cfg.image_token_id, cfg.video_token_id)
+
+        q_res = subprocess.run(
+            [str(BIN), "quantize", "--input", str(hf_dir), "--output", str(quant_dir), "--dtype", quant_dtype],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        print(f"  [quantize] {q_res.stderr.strip()}")
+        muse_path = quant_dir / "model.muse"
+        assert muse_path.is_file()
+
+        # Load the exact dequantized Q8_0/Q4_0 weights into `hf_deq` for bit-exact kernel parity
+        load_dequantized_muse_into_hf(muse_path, hf_deq)
+
+        # Suite 1: Text prefill + 4 decode steps (exact parity vs dequantized HF + quality vs FP32 HF)
+        print("\n--- Suite 1: Text Prefill + 4 Decode Steps ---")
+        prompt_ids = [1, 15, 42, 7, 88, 23, 64]
+        with torch.no_grad():
+            fp32_l0 = hf_fp32(input_ids=torch.tensor([prompt_ids], dtype=torch.long)).logits[0, -1].numpy()
+
+        hf_logits_steps = []
+        with torch.no_grad():
+            hf_out = hf_deq(input_ids=torch.tensor([prompt_ids], dtype=torch.long), use_cache=True)
+            l0 = hf_out.logits[0, -1].float().numpy()
+            hf_logits_steps.append(l0)
+            past_kv = hf_out.past_key_values
+            tok = int(np.argmax(l0))
+            for _ in range(4):
+                step_out = hf_deq(
+                    input_ids=torch.tensor([[tok]], dtype=torch.long),
+                    past_key_values=past_kv,
+                    use_cache=True,
+                )
+                lt = step_out.logits[0, -1].float().numpy()
+                hf_logits_steps.append(lt)
+                past_kv = step_out.past_key_values
+                tok = int(np.argmax(lt))
+
+        out_bin = tmpdir / "text_logits.bin"
+        run_verify([
+            "--model", str(quant_dir),
+            "--mode", "text",
+            "--tokens", ",".join(str(x) for x in prompt_ids),
+            "--decode-steps", "4",
+            "--output", str(out_bin),
+        ])
+        rust_logits = np.fromfile(out_bin, dtype=np.float32).reshape(5, tcfg.vocab_size)
+        check_close(f"text prefill vs FP32 ({quant_dtype} quality)", fp32_l0, rust_logits[0], atol=0.1, min_cos=fp32_min_cos)
+        for s in range(5):
+            label = "text prefill (vs dequant HF)" if s == 0 else f"text decode step {s - 1}"
+            check_close(label, hf_logits_steps[s], rust_logits[s], atol=2e-2, min_cos=0.998)
+            assert int(np.argmax(hf_logits_steps[s])) == int(np.argmax(rust_logits[s])), (
+                f"{label} argmax mismatch!"
+            )
+
+        # Suite 2: Vision Tower (1x6x8)
+        print("\n--- Suite 2: Vision Tower + Pixel Shuffle + Adapter + Projection (1x6x8) ---")
+        torch.manual_seed(123)
+        img_grid = torch.tensor([[1, 6, 8]], dtype=torch.long)
+        img_pixels = torch.randn(48, patch_dim, dtype=torch.float32)
+        with torch.no_grad():
+            hf_img_feats = hf_deq.get_image_features(
+                pixel_values=img_pixels,
+                image_grid_thw=img_grid,
+            ).pooler_output[0].float().numpy()
+
+        in_pix = tmpdir / "img_pixels.bin"
+        out_vis = tmpdir / "img_feats.bin"
+        img_pixels.numpy().astype(np.float32).tofile(in_pix)
+        run_verify([
+            "--model", str(quant_dir),
+            "--mode", "vision",
+            "--input", str(in_pix),
+            "--grid", "1,6,8",
+            "--output", str(out_vis),
+        ])
+        rust_img_feats = np.fromfile(out_vis, dtype=np.float32).reshape(12, tcfg.hidden_size)
+        check_close("vision features (image 1x6x8)", hf_img_feats, rust_img_feats, atol=5e-2, min_cos=0.998)
+
+        # Suite 3: Multimodal Image + Text Prefill
+        print("\n--- Suite 3: Multimodal Image + Text Prefill ---")
+        mm_ids = [1, 10, 20] + [cfg.image_token_id] * 12 + [30, 40]
+        with torch.no_grad():
+            hf_mm = hf_deq(
+                input_ids=torch.tensor([mm_ids], dtype=torch.long),
+                pixel_values=img_pixels,
+                image_grid_thw=img_grid,
+                use_cache=True,
+            )
+            hf_mm_logits = hf_mm.logits[0, -1].float().numpy()
+            pre_emb = hf_deq.model.language_model.embed_tokens(torch.tensor([[1, 10, 20]])).squeeze(0).float().numpy()
+            suf_emb = hf_deq.model.language_model.embed_tokens(torch.tensor([[30, 40]])).squeeze(0).float().numpy()
+
+        combined = np.ascontiguousarray(np.concatenate([pre_emb, rust_img_feats, suf_emb], axis=0), dtype=np.float32)
+        in_mm = tmpdir / "mm_embeds.bin"
+        out_mm = tmpdir / "mm_logits.bin"
+        combined.tofile(in_mm)
+        run_verify([
+            "--model", str(quant_dir),
+            "--mode", "prefill-embed",
+            "--input", str(in_mm),
+            "--decode-steps", "0",
+            "--output", str(out_mm),
+        ])
+        rust_mm_logits = np.fromfile(out_mm, dtype=np.float32)
+        check_close("image+text prefill", hf_mm_logits, rust_mm_logits, atol=2e-2, min_cos=0.998)
+        assert int(np.argmax(hf_mm_logits)) == int(np.argmax(rust_mm_logits))
+
+        # Suite 4: CLI `run` smoke test on quantized model
+        cli_res = subprocess.run(
+            [str(BIN), "run", "--model", str(quant_dir), "--prompt", "hello", "--max-tokens", "4"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        print(f"  [cli run ({quant_dtype})] succeeded (stdout={cli_res.stdout.strip()!r})")
+
+
+
+def run_parity_suite(dtype: torch.dtype, atol: float):
+    dtype_label = "F32" if dtype == torch.float32 else "BF16"
+    print(f"\n================ CROSS-VERIFICATION ({dtype_label}, atol={atol}) ================")
+    cfg, hf_model = build_synthetic_model(dtype=dtype)
+    tcfg = cfg.text_config
+    vcfg = cfg.vision_config
+    patch_dim = vcfg.patch_temporal * 3 * vcfg.patch_size * vcfg.patch_size
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        model_dir = tmpdir / "hf_model"
+        hf_model.save_pretrained(model_dir, safe_serialization=True)
+        write_minimal_tokenizer(model_dir, tcfg.vocab_size, cfg.image_token_id, cfg.video_token_id)
+
+        # ------------------------------------------------------------------
+        # SUITE 1: Text Prefill (len=7 > sliding_window=4) + 4 Decode Steps
+        # ------------------------------------------------------------------
+        print("\n--- Suite 1: Text Prefill + 4 Decode Steps ---")
+        prompt_ids = [1, 15, 42, 7, 88, 23, 64]
+        hf_logits_steps = []
+        with torch.no_grad():
+            hf_out = hf_model(input_ids=torch.tensor([prompt_ids], dtype=torch.long), use_cache=True)
+            l0 = hf_out.logits[0, -1].float().numpy()
+            hf_logits_steps.append(l0)
+            past_kv = hf_out.past_key_values
+            tok = int(np.argmax(l0))
+            for _ in range(4):
+                step_out = hf_model(
+                    input_ids=torch.tensor([[tok]], dtype=torch.long),
+                    past_key_values=past_kv,
+                    use_cache=True,
+                )
+                lt = step_out.logits[0, -1].float().numpy()
+                hf_logits_steps.append(lt)
+                past_kv = step_out.past_key_values
+                tok = int(np.argmax(lt))
+
+        out_bin = tmpdir / "text_logits.bin"
+        run_verify([
+            "--model", str(model_dir),
+            "--mode", "text",
+            "--tokens", ",".join(str(x) for x in prompt_ids),
+            "--decode-steps", "4",
+            "--output", str(out_bin),
+        ])
+        rust_logits = np.fromfile(out_bin, dtype=np.float32).reshape(5, tcfg.vocab_size)
+        for s in range(5):
+            label = "text prefill" if s == 0 else f"text decode step {s - 1}"
+            check_close(label, hf_logits_steps[s], rust_logits[s], atol=atol)
+            assert int(np.argmax(hf_logits_steps[s])) == int(np.argmax(rust_logits[s])), (
+                f"{label} argmax mismatch!"
+            )
+
+        # ------------------------------------------------------------------
+        # SUITE 2: Vision Encoder + Adapter + Projection (non-square multi-window)
+        # ------------------------------------------------------------------
+        print("\n--- Suite 2: Vision Tower + Pixel Shuffle + Adapter + Projection (1x6x8) ---")
+        torch.manual_seed(123)
+        img_grid = torch.tensor([[1, 6, 8]], dtype=torch.long)
+        img_pixels = torch.randn(48, patch_dim, dtype=torch.float32)
+        with torch.no_grad():
+            hf_img_feats = hf_model.get_image_features(
+                pixel_values=img_pixels.to(dtype=dtype),
+                image_grid_thw=img_grid,
+            ).pooler_output[0].float().numpy()
+
+        in_pix = tmpdir / "img_pixels.bin"
+        out_vis = tmpdir / "img_feats.bin"
+        img_pixels.numpy().astype(np.float32).tofile(in_pix)
+        run_verify([
+            "--model", str(model_dir),
+            "--mode", "vision",
+            "--input", str(in_pix),
+            "--grid", "1,6,8",
+            "--output", str(out_vis),
+        ])
+        rust_img_feats = np.fromfile(out_vis, dtype=np.float32).reshape(12, tcfg.hidden_size)
+        check_close("vision features (image 1x6x8)", hf_img_feats, rust_img_feats, atol=atol)
+
+        # ------------------------------------------------------------------
+        # SUITE 3: Multimodal Image + Text Prefill + 3 Decode Steps
+        # ------------------------------------------------------------------
+        print("\n--- Suite 3: Multimodal Image + Text Prefill + 3 Decode Steps ---")
+        mm_ids = [1, 10, 20] + [cfg.image_token_id] * 12 + [30, 40]
+        hf_mm_steps = []
+        with torch.no_grad():
+            hf_mm = hf_model(
+                input_ids=torch.tensor([mm_ids], dtype=torch.long),
+                pixel_values=img_pixels.to(dtype=dtype),
+                image_grid_thw=img_grid,
+                use_cache=True,
+            )
+            ml0 = hf_mm.logits[0, -1].float().numpy()
+            hf_mm_steps.append(ml0)
+            mm_kv = hf_mm.past_key_values
+            tok = int(np.argmax(ml0))
+            for _ in range(3):
+                step_out = hf_model(
+                    input_ids=torch.tensor([[tok]], dtype=torch.long),
+                    past_key_values=mm_kv,
+                    use_cache=True,
+                )
+                mlt = step_out.logits[0, -1].float().numpy()
+                hf_mm_steps.append(mlt)
+                mm_kv = step_out.past_key_values
+                tok = int(np.argmax(mlt))
+
+            pre_emb = hf_model.model.language_model.embed_tokens(torch.tensor([[1, 10, 20]])).squeeze(0).float().numpy()
+            suf_emb = hf_model.model.language_model.embed_tokens(torch.tensor([[30, 40]])).squeeze(0).float().numpy()
+
+        combined = np.ascontiguousarray(np.concatenate([pre_emb, rust_img_feats, suf_emb], axis=0), dtype=np.float32)
+        in_mm = tmpdir / "mm_embeds.bin"
+        out_mm = tmpdir / "mm_logits.bin"
+        combined.tofile(in_mm)
+        run_verify([
+            "--model", str(model_dir),
+            "--mode", "prefill-embed",
+            "--input", str(in_mm),
+            "--decode-steps", "3",
+            "--output", str(out_mm),
+        ])
+        rust_mm_logits = np.fromfile(out_mm, dtype=np.float32).reshape(4, tcfg.vocab_size)
+        for s in range(4):
+            label = "image+text prefill" if s == 0 else f"image+text decode step {s - 1}"
+            check_close(label, hf_mm_steps[s], rust_mm_logits[s], atol=atol)
+            assert int(np.argmax(hf_mm_steps[s])) == int(np.argmax(rust_mm_logits[s]))
+
+        # ------------------------------------------------------------------
+        # SUITE 4: Multimodal Video (grid_t=2, 2x4x6) + Text Prefill
+        # ------------------------------------------------------------------
+        print("\n--- Suite 4: Multimodal Video (2x4x6) + Text Prefill ---")
+        torch.manual_seed(456)
+        vid_grid = torch.tensor([[2, 4, 6]], dtype=torch.long)
+        vid_pixels = torch.randn(48, patch_dim, dtype=torch.float32)
+        with torch.no_grad():
+            hf_vid_feats = hf_model.get_video_features(
+                pixel_values_videos=vid_pixels.to(dtype=dtype),
+                video_grid_thw=vid_grid,
+            ).pooler_output[0].float().numpy()
+
+        in_vpix = tmpdir / "vid_pixels.bin"
+        out_vvis = tmpdir / "vid_feats.bin"
+        vid_pixels.numpy().astype(np.float32).tofile(in_vpix)
+        run_verify([
+            "--model", str(model_dir),
+            "--mode", "vision",
+            "--input", str(in_vpix),
+            "--grid", "2,4,6",
+            "--output", str(out_vvis),
+        ])
+        rust_vid_feats = np.fromfile(out_vvis, dtype=np.float32).reshape(12, tcfg.hidden_size)
+        check_close("vision features (video 2x4x6)", hf_vid_feats, rust_vid_feats, atol=atol)
+
+        vid_ids = [1, 12] + [cfg.video_token_id] * 12 + [55]
+        with torch.no_grad():
+            hf_vm = hf_model(
+                input_ids=torch.tensor([vid_ids], dtype=torch.long),
+                pixel_values_videos=vid_pixels.to(dtype=dtype),
+                video_grid_thw=vid_grid,
+                use_cache=True,
+            )
+            hf_vm_logits = hf_vm.logits[0, -1].float().numpy()
+            vpre = hf_model.model.language_model.embed_tokens(torch.tensor([[1, 12]])).squeeze(0).float().numpy()
+            vsuf = hf_model.model.language_model.embed_tokens(torch.tensor([[55]])).squeeze(0).float().numpy()
+
+        vcombined = np.ascontiguousarray(np.concatenate([vpre, rust_vid_feats, vsuf], axis=0), dtype=np.float32)
+        in_vm = tmpdir / "vm_embeds.bin"
+        out_vm = tmpdir / "vm_logits.bin"
+        vcombined.tofile(in_vm)
+        run_verify([
+            "--model", str(model_dir),
+            "--mode", "prefill-embed",
+            "--input", str(in_vm),
+            "--decode-steps", "0",
+            "--output", str(out_vm),
+        ])
+        rust_vm_logits = np.fromfile(out_vm, dtype=np.float32)
+        check_close("video+text prefill", hf_vm_logits, rust_vm_logits, atol=atol)
+        assert int(np.argmax(hf_vm_logits)) == int(np.argmax(rust_vm_logits))
+
+        # ------------------------------------------------------------------
+        # SUITE 5: End-to-End Raw RGB Image & Video Preprocessing
+        # ------------------------------------------------------------------
+        print("\n--- Suite 5: End-to-End Raw RGB Image & Video Preprocessing ---")
+        rng = np.random.default_rng(777)
+        rgb_img = rng.integers(0, 256, size=(24, 32, 3), dtype=np.uint8)
+        ps, pt = vcfg.patch_size, vcfg.patch_temporal
+        img_t = torch.from_numpy(rgb_img).permute(2, 0, 1).float().unsqueeze(0)
+        img_t = (img_t / 255.0 - 0.5) / 0.5
+        gh, gw = 24 // ps, 32 // ps
+        img_patches = (
+            img_t.view(1, 3, gh, ps, gw, ps)
+            .permute(0, 2, 4, 1, 3, 5)
+            .unsqueeze(3)
+            .expand(-1, -1, -1, pt, -1, -1, -1)
+            .reshape(gh * gw, pt * 3 * ps * ps)
+        )
+        with torch.no_grad():
+            hf_rgb_feats = hf_model.get_image_features(
+                pixel_values=img_patches.to(dtype=dtype),
+                image_grid_thw=torch.tensor([[1, gh, gw]], dtype=torch.long),
+            ).pooler_output[0].float().numpy()
+
+        in_rgb = tmpdir / "img.rgb"
+        out_rgb = tmpdir / "rgb_feats.bin"
+        rgb_img.tofile(in_rgb)
+        run_verify([
+            "--model", str(model_dir),
+            "--mode", "rgb-image",
+            "--input", str(in_rgb),
+            "--dims", "32,24",
+            "--output", str(out_rgb),
+        ])
+        rust_rgb_feats = np.fromfile(out_rgb, dtype=np.float32).reshape(hf_rgb_feats.shape)
+        check_close("raw RGB image -> vision features", hf_rgb_feats, rust_rgb_feats, atol=atol)
+
+        rgb_vid = rng.integers(0, 256, size=(3, 16, 24, 3), dtype=np.uint8)
+        vid_t = torch.from_numpy(rgb_vid).permute(0, 3, 1, 2).float().unsqueeze(0)
+        vid_t = (vid_t / 255.0 - 0.5) / 0.5
+        vid_t = torch.cat([vid_t, vid_t[:, -1:]], dim=1)
+        vgt, vgh, vgw = 4 // pt, 16 // ps, 24 // ps
+        vid_patches = (
+            vid_t.view(1, vgt, pt, 3, vgh, ps, vgw, ps)
+            .permute(0, 1, 4, 6, 2, 3, 5, 7)
+            .reshape(vgt * vgh * vgw, pt * 3 * ps * ps)
+        )
+        with torch.no_grad():
+            hf_rv_feats = hf_model.get_video_features(
+                pixel_values_videos=vid_patches.to(dtype=dtype),
+                video_grid_thw=torch.tensor([[vgt, vgh, vgw]], dtype=torch.long),
+            ).pooler_output[0].float().numpy()
+
+        in_vrgb = tmpdir / "vid.rgb"
+        out_vrgb = tmpdir / "vrgb_feats.bin"
+        rgb_vid.tofile(in_vrgb)
+        run_verify([
+            "--model", str(model_dir),
+            "--mode", "rgb-video",
+            "--input", str(in_vrgb),
+            "--dims", "3,24,16",
+            "--output", str(out_vrgb),
+        ])
+        rust_vrgb_feats = np.fromfile(out_vrgb, dtype=np.float32).reshape(hf_rv_feats.shape)
+        check_close("raw RGB video (3->4 frames) -> vision features", hf_rv_feats, rust_vrgb_feats, atol=atol)
+
+        # ------------------------------------------------------------------
+        # SUITE 6 (F32 only): CLI `run` & OpenAI HTTP Server Smoke Test
+        # ------------------------------------------------------------------
+        if dtype == torch.float32:
+            print("\n--- Suite 6: CLI `run` & OpenAI HTTP Server End-to-End Smoke Test ---")
+            cli_res = subprocess.run(
+                [str(BIN), "run", "--model", str(model_dir), "--prompt", "hello", "--max-tokens", "4"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            print(f"  [cli run] succeeded (stdout={cli_res.stdout.strip()!r})")
+
+            port = 18942
+            srv = subprocess.Popen(
+                [str(BIN), "serve", "--model", str(model_dir), "--host", "127.0.0.1", "--port", str(port)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                for _ in range(30):
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+                            if r.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.1)
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as r:
+                    models_resp = json.loads(r.read().decode())
+                    assert models_resp["object"] == "list"
+                    print(f"  [GET /v1/models] ok ({models_resp['data'][0]['id']})")
+
+                req_body = json.dumps({
+                    "model": "Muse-Glimmer-1.5-30B",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 4,
+                    "temperature": 0.0,
+                }).encode()
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=req_body,
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    chat_resp = json.loads(r.read().decode())
+                    assert chat_resp["object"] == "chat.completion"
+                    assert len(chat_resp["choices"]) == 1
+                    print(f"  [POST /v1/chat/completions] ok (tokens={chat_resp['usage']['completion_tokens']})")
+
+                req_stream = json.dumps({
+                    "model": "Muse-Glimmer-1.5-30B",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 3,
+                    "stream": True,
+                }).encode()
+                req2 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/chat/completions",
+                    data=req_stream,
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req2, timeout=5) as r:
+                    sse = r.read().decode()
+                    assert "data: [DONE]" in sse
+                    print("  [POST /v1/chat/completions stream=true] ok (SSE received [DONE])")
+            finally:
+                srv.terminate()
+                srv.wait(timeout=5)
+
+
