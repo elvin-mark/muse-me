@@ -567,10 +567,8 @@ impl DFlashDrafter {
         // Pre-upload drafter weights to CUDA if CUDA backend is active.
         if let Some(ref cuda) = backend.cuda {
             let fc_view = drafter.store.view(drafter.fc_handle);
-            let lm_view = match drafter.lm_head_handle {
-                Some(h) => drafter.store.view(h),
-                None => target_store.view(target_decoder.lm_head_handle()),
-            };
+            let own_lm = drafter.lm_head_handle.map(|h| drafter.store.view(h));
+            let target_lm = target_store.view(target_decoder.lm_head_handle());
             let specs: Vec<DFlashLayerUploadSpec<'_>> = drafter
                 .layers
                 .iter()
@@ -605,7 +603,8 @@ impl DFlashDrafter {
                 &drafter.hidden_norm,
                 &specs,
                 &drafter.final_norm,
-                lm_view,
+                own_lm,
+                target_lm,
             )?;
         }
 

@@ -969,7 +969,8 @@ struct GpuDFlashPlan {
     hidden_norm: CudaBuf,
     layers: Vec<GpuDFlashLayer>,
     final_norm: CudaBuf,
-    lm_head: GpuWeight,
+    /// Own `lm_head` if drafter has a dedicated one; `None` reuses `decoder.lm_head` in VRAM.
+    lm_head: Option<GpuWeight>,
     scratch: GpuDFlashScratch,
 }
 
@@ -1686,6 +1687,7 @@ impl CudaBackend {
     }
 
     /// Pre-upload a DFlash / DFlash-2 draft model into VRAM if free memory suffices.
+    /// Pass `lm_head = None` to reuse the target decoder's already-uploaded `lm_head` in VRAM.
     /// Returns `true` if the drafter was offloaded to GPU.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
@@ -1695,7 +1697,8 @@ impl CudaBackend {
         hidden_norm: &[f32],
         layers: &[DFlashLayerUploadSpec<'_>],
         final_norm: &[f32],
-        lm_head: TensorView<'_>,
+        lm_head: Option<TensorView<'_>>,
+        fallback_lm_head: TensorView<'_>,
     ) -> Result<bool> {
         let mut st = self.state.lock().expect("CUDA state mutex poisoned");
         let mut free_bytes = 0usize;
@@ -1704,11 +1707,21 @@ impl CudaBackend {
         if rc != 0 {
             return Err(Error::Cuda("cudaMemGetInfo failed".into()));
         }
-        let reserve = 256 * 1024 * 1024usize;
+        let can_reuse_target_lm = lm_head.is_none()
+            && st
+                .decoder
+                .as_ref()
+                .is_some_and(|d| d.lm_head.is_some());
+        let lm_upload_view = if can_reuse_target_lm {
+            None
+        } else {
+            Some(lm_head.unwrap_or(fallback_lm_head))
+        };
+        let reserve = 64 * 1024 * 1024usize;
         let needed: usize = fc.data.len()
             + std::mem::size_of_val(hidden_norm)
             + std::mem::size_of_val(final_norm)
-            + lm_head.data.len()
+            + lm_upload_view.map_or(0, |v| v.data.len())
             + layers
                 .iter()
                 .map(|l| {
@@ -1770,12 +1783,16 @@ impl CudaBackend {
             });
         }
 
+        let gpu_lm = match lm_upload_view {
+            Some(v) => Some(GpuWeight::upload(&v)?),
+            None => None,
+        };
         st.dflash = Some(GpuDFlashPlan {
             fc: GpuWeight::upload(&fc)?,
             hidden_norm: CudaBuf::from_f32(hidden_norm)?,
             layers: gpu_layers,
             final_norm: CudaBuf::from_f32(final_norm)?,
-            lm_head: GpuWeight::upload(&lm_head)?,
+            lm_head: gpu_lm,
             scratch: GpuDFlashScratch::new()?,
         });
         Ok(true)
@@ -1789,7 +1806,8 @@ impl CudaBackend {
         _hidden_norm: &[f32],
         _layers: &[DFlashLayerUploadSpec<'_>],
         _final_norm: &[f32],
-        _lm_head: TensorView<'_>,
+        _lm_head: Option<TensorView<'_>>,
+        _fallback_lm_head: TensorView<'_>,
     ) -> Result<bool> {
         Ok(false)
     }
@@ -1830,9 +1848,21 @@ impl CudaBackend {
         out_logits: &mut [f32],
     ) -> Result<bool> {
         let mut st = self.state.lock().expect("CUDA state mutex poisoned");
+        let shared_lm = st
+            .decoder
+            .as_ref()
+            .and_then(|d| d.lm_head.as_ref())
+            .map(|w| (w.buf.as_ptr(), w.dtype as u32));
         let plan = match st.dflash.as_mut() {
             Some(p) => p,
             None => return Ok(false),
+        };
+        let (lm_ptr, lm_dtype) = match plan.lm_head.as_ref() {
+            Some(w) => (w.buf.as_ptr(), w.dtype as u32),
+            None => match shared_lm {
+                Some(pair) => pair,
+                None => return Ok(false),
+            },
         };
 
         let h = cfg.hidden_size;
@@ -2325,8 +2355,8 @@ impl CudaBackend {
             ffi::muse_cuda_gemm(
                 plan.scratch.d_logits.as_f32_ptr(),
                 pred_hidden,
-                plan.lm_head.buf.as_ptr(),
-                plan.lm_head.dtype as u32,
+                lm_ptr,
+                lm_dtype,
                 std::ptr::null(),
                 n_pred as i32,
                 cfg.vocab_size as i32,

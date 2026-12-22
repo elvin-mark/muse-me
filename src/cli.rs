@@ -180,7 +180,17 @@ fn cmd_run(args: &[String]) -> Result<()> {
         model.backend.describe(),
         if model.vision.is_some() { "enabled" } else { "none" },
         match model.drafter.as_ref() {
-            Some(d) => format!("dflash2(block={}, draft={})", d.config.block_size, d.max_draft_tokens),
+            Some(d) => {
+                let d_dev = if model.backend.cuda.as_ref().is_some_and(|c| c.has_dflash()) {
+                    "gpu"
+                } else {
+                    "cpu"
+                };
+                format!(
+                    "dflash2(block={}, draft={}, {})",
+                    d.config.block_size, d.max_draft_tokens, d_dev
+                )
+            }
             None => "none".to_string(),
         }
     );
