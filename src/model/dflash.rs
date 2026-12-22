@@ -448,7 +448,7 @@ impl DFlashDrafter {
             path.parent().unwrap_or(Path::new("."))
         };
         let cfg_file = base_dir.join("config.json");
-        let mut config = if cfg_file.is_file() {
+        let config = if cfg_file.is_file() {
             DFlashConfig::from_path(&cfg_file)?
         } else if !store.gguf_meta().is_empty() {
             crate::gguf::dflash_config_from_gguf(store.gguf_meta())?
@@ -458,16 +458,6 @@ impl DFlashDrafter {
                 base_dir.display()
             )));
         };
-        if std::env::var_os("MUSE_DFLASH_ROPE_INTERLEAVED").is_some() {
-            config.rope_interleaved = true;
-        }
-        if std::env::var_os("MUSE_DFLASH_TAP_OFFSET").is_some() {
-            for tid in &mut config.target_layer_ids {
-                if *tid + 1 < target_cfg.num_hidden_layers {
-                    *tid += 1;
-                }
-            }
-        }
 
         if config.hidden_size != target_cfg.hidden_size {
             return Err(Error::Config(format!(
@@ -533,17 +523,8 @@ impl DFlashDrafter {
             let w_mu = resolve_draft_handle(&store, &format!("layers.{l}.mlp.up_proj.weight"))?;
             let w_md = resolve_draft_handle(&store, &format!("layers.{l}.mlp.down_proj.weight"))?;
 
-            let no_conv = std::env::var_os("MUSE_DFLASH_NO_CONV").is_some();
-            let attn_conv = if no_conv {
-                None
-            } else {
-                load_optional_conv(&store, l, "attn_conv", &config)?
-            };
-            let mlp_conv = if no_conv {
-                None
-            } else {
-                load_optional_conv(&store, l, "mlp_conv", &config)?
-            };
+            let attn_conv = load_optional_conv(&store, l, "attn_conv", &config)?;
+            let mlp_conv = load_optional_conv(&store, l, "mlp_conv", &config)?;
 
             layers.push(DraftLayerWeights {
                 input_layernorm,
@@ -682,64 +663,41 @@ impl DFlashDrafter {
         let mut block_tokens = vec![self.config.mask_token_id; block_size];
         block_tokens[0] = anchor_token;
 
-        // Embed block tokens (drafter's own embed_tokens if present, else target's)
+        // Embed block tokens using raw `embed_tokens` rows (drafter's own if present, else target's).
+        // Matches llama.cpp `dflash.cpp`: DFlash/DFlash-2 does NOT apply Muse-Glimmer's weightless RMSNorm
+        // to the noise block embeddings.
         let h = self.config.hidden_size;
-        let raw_embed = std::env::var_os("MUSE_DFLASH_RAW_EMBED").is_some();
-        if let Some(eh) = self.embed_handle {
-            let emb = self.store.view(eh);
-            for (t, &tid) in block_tokens.iter().enumerate() {
-                let id = tid as usize;
-                if id >= self.config.vocab_size {
-                    return Err(Error::Model(format!(
-                        "draft token id {id} out of range (vocab_size={})",
-                        self.config.vocab_size
-                    )));
-                }
-                let src = emb.row_bytes(id, h);
-                let dst = &mut session.scratch.block_embeds[t * h..(t + 1) * h];
-                decode_to_f32(src, emb.dtype, dst);
-            }
-            if !raw_embed {
-                scalar::rmsnorm_noscale_inplace(
-                    &mut session.scratch.block_embeds[..block_size * h],
-                    block_size,
-                    h,
-                    target_cfg.rms_norm_eps,
-                );
-            }
-        } else if raw_embed {
-            let emb = target_store
+        let _ = target_cfg;
+        let emb = if let Some(eh) = self.embed_handle {
+            self.store.view(eh)
+        } else {
+            target_store
                 .get_any(&[
                     "model.language_model.embed_tokens.weight",
                     "language_model.embed_tokens.weight",
                     "model.embed_tokens.weight",
                     "embed_tokens.weight",
                 ])
-                .ok_or_else(|| Error::Model("missing target embed_tokens.weight".into()))?;
-            for (t, &tid) in block_tokens.iter().enumerate() {
-                let id = tid as usize;
-                let src = emb.row_bytes(id, h);
-                let dst = &mut session.scratch.block_embeds[t * h..(t + 1) * h];
-                decode_to_f32(src, emb.dtype, dst);
+                .ok_or_else(|| Error::Model("missing target embed_tokens.weight".into()))?
+        };
+        for (t, &tid) in block_tokens.iter().enumerate() {
+            let id = tid as usize;
+            if id >= self.config.vocab_size {
+                return Err(Error::Model(format!(
+                    "draft token id {id} out of range (vocab_size={})",
+                    self.config.vocab_size
+                )));
             }
-        } else {
-            target_decoder.embed_tokens(
-                target_cfg,
-                target_store,
-                backend,
-                &block_tokens,
-                &mut session.scratch.block_embeds[..block_size * h],
-            )?;
+            let src = emb.row_bytes(id, h);
+            let dst = &mut session.scratch.block_embeds[t * h..(t + 1) * h];
+            decode_to_f32(src, emb.dtype, dst);
         }
 
-        let output_multiplier = self
-            .config
-            .output_multiplier
-            .unwrap_or(target_cfg.output_multiplier);
-        let softcap = self
-            .config
-            .final_logit_softcapping
-            .unwrap_or(target_cfg.final_logit_softcapping);
+        // Matches llama.cpp `dflash.cpp`: only apply logit_scale / final_logit_softcapping when
+        // explicitly configured on the draft model itself (never inherit target's scale/softcap,
+        // which would shrink unary logits ~5x relative to the CandidateSelector bilinear score).
+        let output_multiplier = self.config.output_multiplier.unwrap_or(1.0);
+        let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
 
         let n_pred = block_size - 1;
         let total_logits = n_pred * self.config.vocab_size;

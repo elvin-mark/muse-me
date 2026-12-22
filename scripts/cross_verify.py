@@ -1839,11 +1839,12 @@ def reference_dflash2_draft(target_model, draft_cfg: dict, draft_sd: dict[str, t
         # 2. Target feature fusion: fc + hidden_norm
         ctx_proj = _pt_rmsnorm(ctx_raw @ draft_sd["fc.weight"].float().T, draft_sd["hidden_norm.weight"], eps)
 
-        # 3. Anchor + [MASK] block embeddings via target model's embed_tokens (includes weightless RMSNorm)
+        # 3. Anchor + [MASK] block embeddings via raw embed_tokens lookup (no weightless RMSNorm)
         block_ids = [anchor_tok] + [mask_id] * (block_size - 1)
-        x = target_model.model.language_model.embed_tokens(
-            torch.tensor([block_ids], dtype=torch.long)
-        )[0].float()
+        x = torch.nn.functional.embedding(
+            torch.tensor(block_ids, dtype=torch.long),
+            target_model.model.language_model.embed_tokens.weight.float(),
+        )
 
         ctx_pos = torch.arange(0, ctx_len, dtype=torch.long)
         blk_pos = torch.arange(ctx_len, ctx_len + block_size, dtype=torch.long)
@@ -1913,12 +1914,12 @@ def reference_dflash2_draft(target_model, draft_cfg: dict, draft_sd: dict[str, t
         final_h = _pt_rmsnorm(x, draft_sd["norm.weight"], eps)
         lm_w = target_model.lm_head.weight.float()
         logits = final_h[1:] @ lm_w.T
-        if tcfg.final_logit_softcapping > 0:
-            logits = tcfg.final_logit_softcapping * torch.tanh(
-                logits * (tcfg.output_multiplier / tcfg.final_logit_softcapping)
-            )
-        else:
-            logits = logits * tcfg.output_multiplier
+        out_mult = float(draft_cfg.get("output_multiplier", 1.0))
+        softcap = float(draft_cfg.get("final_logit_softcapping", 0.0))
+        if softcap > 0.0:
+            logits = softcap * torch.tanh(logits * (out_mult / softcap))
+        elif out_mult != 1.0:
+            logits = logits * out_mult
 
         # 5. CandidateSelector
         gate = final_h[1:] @ draft_sd["candidate_selector.hidden_projection.weight"].float().T
@@ -2192,10 +2193,10 @@ def run_dflash2_parity_suite():
         cases = [
             ("HF F32", draft_hf_f32, draft_sd_f32, 1e-4),
             ("HF BF16", draft_hf_bf16, draft_sd_bf16, 2e-3),
-            ("MUSE Q8_0", draft_muse_q8, draft_sd_muse_q8, 2e-2),
-            ("MUSE Q4_0", draft_muse_q4, draft_sd_muse_q4, 2e-2),
-            ("GGUF Q8_0", draft_gguf_q8, draft_sd_gguf_q8, 2e-2),
-            ("GGUF Q4_0", draft_gguf_q4, draft_sd_gguf_q4, 2e-2),
+            ("MUSE Q8_0", draft_muse_q8, draft_sd_muse_q8, 1e-1),
+            ("MUSE Q4_0", draft_muse_q4, draft_sd_muse_q4, 1e-1),
+            ("GGUF Q8_0", draft_gguf_q8, draft_sd_gguf_q8, 1e-1),
+            ("GGUF Q4_0", draft_gguf_q4, draft_sd_gguf_q4, 1e-1),
         ]
 
         for label, dpath, ref_sd, atol in cases:

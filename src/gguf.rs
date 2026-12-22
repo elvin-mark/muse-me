@@ -749,7 +749,12 @@ pub fn dflash_config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<DFla
     };
 
     let block_size = get_u("block_size").unwrap_or(16).max(2);
-    let mask_token_id = get_u("mask_token_id").unwrap_or(201_818) as u32;
+    let mask_token_id = get_u("mask_token_id")
+        .or_else(|| {
+            meta.get("tokenizer.ggml.mask_token_id")
+                .and_then(GgufValue::as_usize)
+        })
+        .unwrap_or(201_818) as u32;
     let num_target_layers = get_u("num_target_layers").unwrap_or(52);
     let target_layer_ids: Vec<usize> = if let Some(arr) = meta
         .get("dflash.target_layer_ids")
