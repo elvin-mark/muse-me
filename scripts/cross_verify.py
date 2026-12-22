@@ -1657,6 +1657,575 @@ def run_llamacpp_mmproj_parity_suite():
         assert int(np.argmax(hf_mm_logits)) == int(np.argmax(rust_mm_logits))
 
 
+def build_synthetic_dflash2_drafter(target_cfg, dtype: torch.dtype = torch.float32, seed: int = 2026):
+    """Build a small synthetic DFlash2DraftModel matching `target_cfg`."""
+    tcfg = target_cfg.text_config
+    h = tcfg.hidden_size
+    inter = tcfg.intermediate_size
+    vocab = tcfg.vocab_size
+    num_layers = 2
+    n_heads = tcfg.num_attention_heads
+    n_kv = max(1, min(tcfg.num_key_value_heads * 2, n_heads))
+    head_dim = tcfg.head_dim
+    q_dim = n_heads * head_dim
+    kv_dim = n_kv * head_dim
+    target_layer_ids = [0, max(0, tcfg.num_hidden_layers - 2)]
+    block_size = 5
+    mask_token_id = vocab - 1
+    conv_kernel_size = 2
+    conv_group_size = 16 if h % 16 == 0 else max(1, h // 2)
+    n_groups = h // conv_group_size
+    conv_delta_dim = n_groups * conv_kernel_size
+    selector_rank = 32
+    selector_top_k = 8
+
+    draft_cfg = {
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "qwen3",
+        "hidden_size": h,
+        "intermediate_size": inter,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": n_heads,
+        "num_key_value_heads": n_kv,
+        "head_dim": head_dim,
+        "rms_norm_eps": float(tcfg.rms_norm_eps),
+        "rope_parameters": {
+            "rope_theta": float(tcfg.rope_parameters["rope_theta"]),
+            "rope_type": "default",
+        },
+        "vocab_size": vocab,
+        "max_position_embeddings": 1024,
+        "hidden_act": "silu",
+        "attention_bias": False,
+        "tie_word_embeddings": False,
+        "is_causal": False,
+        "num_target_layers": tcfg.num_hidden_layers,
+        "bos_token_id": tcfg.bos_token_id,
+        "eos_token_id": [tcfg.eos_token_id],
+        "pad_token_id": tcfg.pad_token_id,
+        "dflash_config": {
+            "block_size": block_size,
+            "mask_token_id": mask_token_id,
+            "target_layer_ids": target_layer_ids,
+            "conv_kernel_size": conv_kernel_size,
+            "conv_group_size": conv_group_size,
+            "selector_rank": selector_rank,
+            "selector_top_k": selector_top_k,
+        },
+        "sliding_window": int(tcfg.sliding_window),
+        "use_sliding_window": True,
+        "max_window_layers": num_layers,
+        "layer_types": ["sliding_attention"] * num_layers,
+        "use_cache": False,
+    }
+
+    gen = torch.Generator().manual_seed(seed)
+
+    def randn(shape, std=0.05):
+        return (torch.randn(shape, generator=gen, dtype=torch.float32) * std).to(dtype)
+
+    sd: dict[str, torch.Tensor] = {}
+    sd["fc.weight"] = randn((h, len(target_layer_ids) * h), 0.05)
+    sd["hidden_norm.weight"] = (1.0 + randn((h,), 0.05).float()).to(dtype)
+    sd["norm.weight"] = (1.0 + randn((h,), 0.05).float()).to(dtype)
+
+    for l in range(num_layers):
+        sd[f"layers.{l}.input_layernorm.weight"] = (1.0 + randn((h,), 0.05).float()).to(dtype)
+        sd[f"layers.{l}.post_attention_layernorm.weight"] = (1.0 + randn((h,), 0.05).float()).to(dtype)
+        sd[f"layers.{l}.self_attn.q_norm.weight"] = (1.0 + randn((head_dim,), 0.05).float()).to(dtype)
+        sd[f"layers.{l}.self_attn.k_norm.weight"] = (1.0 + randn((head_dim,), 0.05).float()).to(dtype)
+        sd[f"layers.{l}.self_attn.q_proj.weight"] = randn((q_dim, h), 0.05)
+        sd[f"layers.{l}.self_attn.k_proj.weight"] = randn((kv_dim, h), 0.05)
+        sd[f"layers.{l}.self_attn.v_proj.weight"] = randn((kv_dim, h), 0.05)
+        sd[f"layers.{l}.self_attn.o_proj.weight"] = randn((h, q_dim), 0.05)
+        sd[f"layers.{l}.mlp.gate_proj.weight"] = randn((inter, h), 0.05)
+        sd[f"layers.{l}.mlp.up_proj.weight"] = randn((inter, h), 0.05)
+        sd[f"layers.{l}.mlp.down_proj.weight"] = randn((h, inter), 0.05)
+
+        bk = torch.zeros((n_groups, conv_kernel_size), dtype=torch.float32)
+        bk[:, 0] = 1.0
+        bk[:, 1] = 0.08
+        for cname in ("attn_conv", "mlp_conv"):
+            sd[f"layers.{l}.{cname}.base_kernel"] = bk.clone().to(dtype)
+            sd[f"layers.{l}.{cname}.kernel_projection.weight"] = randn((conv_delta_dim, h), 0.02)
+
+    sd["candidate_selector.hidden_projection.weight"] = randn((selector_rank, h), 0.05)
+    sd["candidate_selector.predecessor_codebook"] = randn((vocab, selector_rank), 0.05)
+    sd["candidate_selector.successor_codebook"] = randn((vocab, selector_rank), 0.05)
+    return draft_cfg, sd
+
+
+def _pt_rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.float()
+    rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    return xf * rms * w.float()
+
+
+def _pt_apply_neox_rope(x: torch.Tensor, positions: torch.Tensor, theta: float) -> torch.Tensor:
+    # x: [seq, heads, head_dim]
+    head_dim = x.shape[-1]
+    half = head_dim // 2
+    inv_freq = 1.0 / (theta ** (torch.arange(0, half, dtype=torch.float64) * 2.0 / head_dim))
+    angles = positions.to(torch.float64)[:, None] * inv_freq[None, :]
+    cos = torch.cos(angles).float()[:, None, :]
+    sin = torch.sin(angles).float()[:, None, :]
+    x0 = x[..., :half]
+    x1 = x[..., half:]
+    return torch.cat([x0 * cos - x1 * sin, x1 * cos + x0 * sin], dim=-1)
+
+
+def _pt_grouped_conv(x: torch.Tensor, base_kernel: torch.Tensor, delta: torch.Tensor, group_size: int, kernel_size: int) -> torch.Tensor:
+    # x: [B, H], base_kernel: [G, K], delta: [B, G*K]
+    B, H = x.shape
+    G = H // group_size
+    d = delta.view(B, G, kernel_size)
+    out = torch.zeros_like(x)
+    for t in range(B):
+        for j in range(kernel_size):
+            if t >= j:
+                coeff = (base_kernel[:, j] + d[t, :, j]).repeat_interleave(group_size)
+                out[t] = out[t] + coeff * x[t - j]
+    return out
+
+
+def reference_dflash2_draft(target_model, draft_cfg: dict, draft_sd: dict[str, torch.Tensor], prompt_ids: list[int]):
+    """Pure PyTorch reference forward pass for DFlash2DraftModel matching Muse-Glimmer."""
+    tcfg = target_model.config.text_config
+    df = draft_cfg["dflash_config"]
+    h = draft_cfg["hidden_size"]
+    n_heads = draft_cfg["num_attention_heads"]
+    n_kv = draft_cfg["num_key_value_heads"]
+    head_dim = draft_cfg["head_dim"]
+    gqa_group = n_heads // n_kv
+    eps = draft_cfg["rms_norm_eps"]
+    theta = draft_cfg["rope_parameters"]["rope_theta"]
+    sw = draft_cfg["sliding_window"]
+    block_size = df["block_size"]
+    mask_id = df["mask_token_id"]
+    target_layer_ids = df["target_layer_ids"]
+    conv_k = df["conv_kernel_size"]
+    conv_g = df["conv_group_size"]
+    top_k = df["selector_top_k"]
+
+    with torch.no_grad():
+        # 1. Target prefill capturing exact post-layer hidden states at `target_layer_ids`
+        captured: dict[int, torch.Tensor] = {}
+        hooks = []
+        for tid in set(target_layer_ids):
+            def _make_hook(layer_idx: int):
+                def _hook(_mod, _inp, output):
+                    h_out = output[0] if isinstance(output, tuple) else output
+                    captured[layer_idx] = h_out[0].detach().float()
+                return _hook
+            hooks.append(
+                target_model.model.language_model.layers[tid].register_forward_hook(_make_hook(tid))
+            )
+        try:
+            out = target_model(
+                input_ids=torch.tensor([prompt_ids], dtype=torch.long),
+                use_cache=False,
+            )
+        finally:
+            for hk in hooks:
+                hk.remove()
+        anchor_tok = int(torch.argmax(out.logits[0, -1]).item())
+        ctx_len = len(prompt_ids)
+        tapped = [captured[tid] for tid in target_layer_ids]
+        ctx_raw = torch.cat(tapped, dim=-1)  # [ctx_len, M * H]
+
+        # 2. Target feature fusion: fc + hidden_norm
+        ctx_proj = _pt_rmsnorm(ctx_raw @ draft_sd["fc.weight"].float().T, draft_sd["hidden_norm.weight"], eps)
+
+        # 3. Anchor + [MASK] block embeddings via target model's embed_tokens (includes weightless RMSNorm)
+        block_ids = [anchor_tok] + [mask_id] * (block_size - 1)
+        x = target_model.model.language_model.embed_tokens(
+            torch.tensor([block_ids], dtype=torch.long)
+        )[0].float()
+
+        ctx_pos = torch.arange(0, ctx_len, dtype=torch.long)
+        blk_pos = torch.arange(ctx_len, ctx_len + block_size, dtype=torch.long)
+        scale = 1.0 / (head_dim ** 0.5)
+
+        # 4. Draft layers
+        for l in range(draft_cfg["num_hidden_layers"]):
+            wk = draft_sd[f"layers.{l}.self_attn.k_proj.weight"].float()
+            wv = draft_sd[f"layers.{l}.self_attn.v_proj.weight"].float()
+            wq = draft_sd[f"layers.{l}.self_attn.q_proj.weight"].float()
+            wo = draft_sd[f"layers.{l}.self_attn.o_proj.weight"].float()
+            q_norm_w = draft_sd[f"layers.{l}.self_attn.q_norm.weight"]
+            k_norm_w = draft_sd[f"layers.{l}.self_attn.k_norm.weight"]
+
+            k_ctx = (ctx_proj @ wk.T).view(ctx_len, n_kv, head_dim)
+            v_ctx = (ctx_proj @ wv.T).view(ctx_len, n_kv, head_dim)
+            k_ctx = _pt_apply_neox_rope(_pt_rmsnorm(k_ctx, k_norm_w, eps), ctx_pos, theta)
+
+            u = _pt_rmsnorm(x, draft_sd[f"layers.{l}.input_layernorm.weight"], eps)
+            q = (u @ wq.T).view(block_size, n_heads, head_dim)
+            k_blk = (u @ wk.T).view(block_size, n_kv, head_dim)
+            v_blk = (u @ wv.T).view(block_size, n_kv, head_dim)
+            q = _pt_apply_neox_rope(_pt_rmsnorm(q, q_norm_w, eps), blk_pos, theta)
+            k_blk = _pt_apply_neox_rope(_pt_rmsnorm(k_blk, k_norm_w, eps), blk_pos, theta)
+
+            attn_out = torch.zeros((block_size, n_heads, head_dim), dtype=torch.float32)
+            for t in range(block_size):
+                q_pos = ctx_len + t
+                k_start = max(0, q_pos - sw + 1)
+                k_all = torch.cat([k_ctx[k_start:ctx_len], k_blk], dim=0)
+                v_all = torch.cat([v_ctx[k_start:ctx_len], v_blk], dim=0)
+                for head in range(n_heads):
+                    kv_h = head // gqa_group
+                    scores = (q[t, head] @ k_all[:, kv_h].T) * scale
+                    probs = torch.softmax(scores, dim=-1)
+                    attn_out[t, head] = probs @ v_all[:, kv_h]
+
+            proj_out = attn_out.reshape(block_size, n_heads * head_dim) @ wo.T
+            if f"layers.{l}.attn_conv.base_kernel" in draft_sd:
+                delta = proj_out @ draft_sd[f"layers.{l}.attn_conv.kernel_projection.weight"].float().T
+                proj_out = _pt_grouped_conv(proj_out, draft_sd[f"layers.{l}.attn_conv.base_kernel"].float(), delta, conv_g, conv_k)
+            x = x + proj_out
+
+            z = _pt_rmsnorm(x, draft_sd[f"layers.{l}.post_attention_layernorm.weight"], eps)
+            mg = z @ draft_sd[f"layers.{l}.mlp.gate_proj.weight"].float().T
+            mu = z @ draft_sd[f"layers.{l}.mlp.up_proj.weight"].float().T
+            md = (torch.nn.functional.silu(mg) * mu) @ draft_sd[f"layers.{l}.mlp.down_proj.weight"].float().T
+            if f"layers.{l}.mlp_conv.base_kernel" in draft_sd:
+                delta = md @ draft_sd[f"layers.{l}.mlp_conv.kernel_projection.weight"].float().T
+                md = _pt_grouped_conv(md, draft_sd[f"layers.{l}.mlp_conv.base_kernel"].float(), delta, conv_g, conv_k)
+            x = x + md
+
+        final_h = _pt_rmsnorm(x, draft_sd["norm.weight"], eps)
+        lm_w = target_model.lm_head.weight.float()
+        logits = final_h[1:] @ lm_w.T
+        if tcfg.final_logit_softcapping > 0:
+            logits = tcfg.final_logit_softcapping * torch.tanh(
+                logits * (tcfg.output_multiplier / tcfg.final_logit_softcapping)
+            )
+        else:
+            logits = logits * tcfg.output_multiplier
+
+        # 5. CandidateSelector
+        gate = final_h[1:] @ draft_sd["candidate_selector.hidden_projection.weight"].float().T
+        pred_cb = draft_sd["candidate_selector.predecessor_codebook"].float()
+        succ_cb = draft_sd["candidate_selector.successor_codebook"].float()
+        selected = []
+        prev_tok = anchor_tok
+        for t in range(block_size - 1):
+            vals, idxs = torch.topk(logits[t], k=min(top_k, logits.shape[-1]))
+            q_vec = pred_cb[prev_tok] * gate[t]
+            pair_scores = vals + (succ_cb[idxs] @ q_vec)
+            best = int(idxs[int(torch.argmax(pair_scores).item())].item())
+            selected.append(best)
+            prev_tok = best
+
+        return logits.numpy(), selected
+
+
+def export_dflash2_hf(out_dir: Path, draft_cfg: dict, draft_sd: dict[str, torch.Tensor], dtype: torch.dtype):
+    from safetensors.torch import save_file
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "config.json").write_text(json.dumps(draft_cfg, indent=2))
+    cast_sd = {k: v.to(dtype).contiguous() for k, v in draft_sd.items()}
+    save_file(cast_sd, str(out_dir / "model.safetensors"))
+
+
+def _draft_hf_name_to_gguf(name: str) -> str:
+    if name == "fc.weight":
+        return "dflash.fc.weight"
+    if name == "hidden_norm.weight":
+        return "dflash.hidden_norm.weight"
+    if name == "norm.weight":
+        return "output_norm.weight"
+    if name.startswith("candidate_selector."):
+        return "dflash." + name
+    if name.startswith("layers."):
+        parts = name.split(".", 2)
+        l = parts[1]
+        suf = parts[2]
+        m = {
+            "input_layernorm.weight": "attn_norm.weight",
+            "post_attention_layernorm.weight": "post_attention_norm.weight",
+            "self_attn.q_proj.weight": "attn_q.weight",
+            "self_attn.k_proj.weight": "attn_k.weight",
+            "self_attn.v_proj.weight": "attn_v.weight",
+            "self_attn.o_proj.weight": "attn_output.weight",
+            "self_attn.q_norm.weight": "attn_q_norm.weight",
+            "self_attn.k_norm.weight": "attn_k_norm.weight",
+            "mlp.gate_proj.weight": "ffn_gate.weight",
+            "mlp.up_proj.weight": "ffn_up.weight",
+            "mlp.down_proj.weight": "ffn_down.weight",
+            "attn_conv.base_kernel": "attn_conv.base_kernel",
+            "attn_conv.kernel_projection.weight": "attn_conv.kernel_projection.weight",
+            "mlp_conv.base_kernel": "mlp_conv.base_kernel",
+            "mlp_conv.kernel_projection.weight": "mlp_conv.kernel_projection.weight",
+        }
+        if suf in m:
+            return f"blk.{l}.{m[suf]}"
+    return name
+
+
+def export_dflash2_gguf(
+    out_path: Path,
+    draft_cfg: dict,
+    draft_sd: dict[str, torch.Tensor],
+    quant_mode: str,
+) -> dict[str, torch.Tensor]:
+    """Export a standalone GGUF v3 DFlash2DraftModel with embedded `dflash.*` metadata."""
+    alignment = 32
+    df = draft_cfg["dflash_config"]
+
+    def pack_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    def pack_kv_str(k: str, v: str) -> bytes:
+        return pack_str(k) + struct.pack("<I", 8) + pack_str(v)
+
+    def pack_kv_u32(k: str, v: int) -> bytes:
+        return pack_str(k) + struct.pack("<II", 4, v)
+
+    def pack_kv_f32(k: str, v: float) -> bytes:
+        return pack_str(k) + struct.pack("<If", 6, v)
+
+    def pack_kv_bool(k: str, v: bool) -> bytes:
+        return pack_str(k) + struct.pack("<IB", 7, 1 if v else 0)
+
+    def pack_kv_u32_arr(k: str, vals: list[int]) -> bytes:
+        return pack_str(k) + struct.pack("<IIQ", 9, 4, len(vals)) + struct.pack(f"<{len(vals)}I", *vals)
+
+    def pack_kv_str_arr(k: str, vals: list[str]) -> bytes:
+        buf = pack_str(k) + struct.pack("<IIQ", 9, 8, len(vals))
+        for s in vals:
+            buf += pack_str(s)
+        return buf
+
+    kvs = [
+        pack_kv_str("general.architecture", "dflash2"),
+        pack_kv_u32("general.alignment", alignment),
+        pack_kv_u32("dflash2.vocab_size", draft_cfg["vocab_size"]),
+        pack_kv_u32("dflash2.embedding_length", draft_cfg["hidden_size"]),
+        pack_kv_u32("dflash2.feed_forward_length", draft_cfg["intermediate_size"]),
+        pack_kv_u32("dflash2.block_count", draft_cfg["num_hidden_layers"]),
+        pack_kv_u32("dflash2.attention.head_count", draft_cfg["num_attention_heads"]),
+        pack_kv_u32("dflash2.attention.head_count_kv", draft_cfg["num_key_value_heads"]),
+        pack_kv_u32("dflash2.attention.key_length", draft_cfg["head_dim"]),
+        pack_kv_u32("dflash2.context_length", draft_cfg["max_position_embeddings"]),
+        pack_kv_f32("dflash2.attention.layer_norm_rms_epsilon", draft_cfg["rms_norm_eps"]),
+        pack_kv_f32("dflash2.rope.freq_base", draft_cfg["rope_parameters"]["rope_theta"]),
+        pack_kv_u32("dflash2.attention.sliding_window", draft_cfg["sliding_window"]),
+        pack_kv_bool("dflash.use_sliding_window", bool(draft_cfg["use_sliding_window"])),
+        pack_kv_str_arr("dflash.layer_types", list(draft_cfg["layer_types"])),
+        pack_kv_u32("dflash.block_size", df["block_size"]),
+        pack_kv_u32("dflash.mask_token_id", df["mask_token_id"]),
+        pack_kv_u32("dflash.num_target_layers", draft_cfg["num_target_layers"]),
+        pack_kv_u32_arr("dflash.target_layer_ids", list(df["target_layer_ids"])),
+        pack_kv_u32("dflash.conv_kernel_size", df["conv_kernel_size"]),
+        pack_kv_u32("dflash.conv_group_size", df["conv_group_size"]),
+        pack_kv_u32("dflash.selector_rank", df["selector_rank"]),
+        pack_kv_u32("dflash.selector_top_k", df["selector_top_k"]),
+    ]
+
+    tensor_entries = []
+    payloads = []
+    deq_sd = {}
+    cur_off = 0
+
+    for hf_name, param in draft_sd.items():
+        arr = np.ascontiguousarray(param.detach().cpu().float().numpy())
+        gname = _draft_hf_name_to_gguf(hf_name)
+        use_quant = (
+            arr.ndim == 2
+            and arr.shape[1] % 32 == 0
+            and arr.size >= 1024
+            and "base_kernel" not in hf_name
+        )
+        if use_quant and quant_mode == "q8_0":
+            raw_b, deq_arr = quantize_ggml_q8_0(arr)
+            ggml_type = 8
+        elif use_quant and quant_mode == "q4_0":
+            raw_b, deq_arr = quantize_ggml_q4_0(arr)
+            ggml_type = 2
+        else:
+            raw_b = arr.tobytes()
+            deq_arr = arr
+            ggml_type = 0
+
+        deq_sd[hf_name] = torch.from_numpy(deq_arr)
+        pad = (alignment - (cur_off % alignment)) % alignment
+        if pad:
+            payloads.append(b"\x00" * pad)
+            cur_off += pad
+        ggml_dims = list(reversed(arr.shape))
+        tensor_entries.append((gname, ggml_dims, ggml_type, cur_off))
+        payloads.append(raw_b)
+        cur_off += len(raw_b)
+
+    buf = bytearray()
+    buf += b"GGUF"
+    buf += struct.pack("<IQQ", 3, len(tensor_entries), len(kvs))
+    for kv in kvs:
+        buf += kv
+    for gname, gdims, gtype, goff in tensor_entries:
+        buf += pack_str(gname)
+        buf += struct.pack("<I", len(gdims))
+        for d in gdims:
+            buf += struct.pack("<Q", d)
+        buf += struct.pack("<IQ", gtype, goff)
+    hdr_pad = (alignment - (len(buf) % alignment)) % alignment
+    if hdr_pad:
+        buf += b"\x00" * hdr_pad
+    for p in payloads:
+        buf += p
+    out_path.write_bytes(buf)
+    return deq_sd
+
+
+def _load_dequantized_muse_dict(muse_path: Path) -> dict[str, torch.Tensor]:
+    raw = muse_path.read_bytes()
+    assert raw[:8] == b"MUSEBIN1"
+    hdr_len = struct.unpack("<Q", raw[8:16])[0]
+    hdr = json.loads(raw[16 : 16 + hdr_len].decode("utf-8"))
+    data_base = (16 + hdr_len + 63) & ~63
+    sd = {}
+    for name, info in hdr.items():
+        dtype = info["dtype"]
+        shape = tuple(info["shape"])
+        s, e = info["data_offsets"]
+        payload = raw[data_base + s : data_base + e]
+        if dtype == "F32":
+            arr = np.frombuffer(payload, dtype=np.float32).copy().reshape(shape)
+        elif dtype == "Q8_0":
+            rows, cols = shape
+            n_blocks = rows * (cols // 32)
+            blk = np.frombuffer(payload, dtype=np.uint8).reshape(n_blocks, 36)
+            scales = blk[:, :4].copy().view(np.float32)
+            qs = blk[:, 4:].copy().view(np.int8).astype(np.float32)
+            arr = (qs * scales).reshape(shape)
+        elif dtype == "Q4_0":
+            rows, cols = shape
+            n_blocks = rows * (cols // 32)
+            blk = np.frombuffer(payload, dtype=np.uint8).reshape(n_blocks, 20)
+            scales = blk[:, :4].copy().view(np.float32)
+            packed = blk[:, 4:]
+            lo = (packed & 0x0F).astype(np.int32) - 8
+            hi = (packed >> 4).astype(np.int32) - 8
+            qs = np.empty((n_blocks, 32), dtype=np.float32)
+            qs[:, 0::2] = lo
+            qs[:, 1::2] = hi
+            arr = (qs * scales).reshape(shape)
+        else:
+            raise ValueError(f"unexpected dtype {dtype} in .muse")
+        sd[name] = torch.from_numpy(arr)
+    return sd
+
+
+def run_dflash2_parity_suite():
+    print("\n================ CROSS-VERIFICATION (DFLASH-2 DRAFTER: HF / MUSE / GGUF) ================")
+    cfg, hf_target = build_synthetic_model(dtype=torch.float32)
+    tcfg = cfg.text_config
+    draft_cfg, draft_sd_f32 = build_synthetic_dflash2_drafter(cfg, dtype=torch.float32)
+    block_size = draft_cfg["dflash_config"]["block_size"]
+    n_pred = block_size - 1
+    prompt_ids = [1, 15, 42, 7, 88, 23, 64]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        target_dir = tmpdir / "target_hf"
+        hf_target.save_pretrained(target_dir, safe_serialization=True)
+        write_minimal_tokenizer(target_dir, tcfg.vocab_size, cfg.image_token_id, cfg.video_token_id)
+
+        # Baseline greedy tokens from target model alone (no drafter)
+        base_out = tmpdir / "base_spec.bin"
+        run_verify([
+            "--model", str(target_dir),
+            "--mode", "dflash-spec",
+            "--tokens", ",".join(str(x) for x in prompt_ids),
+            "--decode-steps", "12",
+            "--output", str(base_out),
+        ])
+        base_tokens = [int(x) for x in np.fromfile(base_out, dtype=np.float32)]
+
+        # Prepare all 6 drafter formats + their exact dequantized PyTorch state dicts
+        draft_hf_f32 = tmpdir / "draft_hf_f32"
+        draft_hf_bf16 = tmpdir / "draft_hf_bf16"
+        draft_muse_q8 = tmpdir / "draft_muse_q8"
+        draft_muse_q4 = tmpdir / "draft_muse_q4"
+        draft_gguf_q8 = tmpdir / "draft_q8_0.gguf"
+        draft_gguf_q4 = tmpdir / "draft_q4_0.gguf"
+
+        export_dflash2_hf(draft_hf_f32, draft_cfg, draft_sd_f32, torch.float32)
+        export_dflash2_hf(draft_hf_bf16, draft_cfg, draft_sd_f32, torch.bfloat16)
+        draft_sd_bf16 = {k: v.to(torch.bfloat16).float() for k, v in draft_sd_f32.items()}
+
+        for qtype, out_d in [("q8_0", draft_muse_q8), ("q4_0", draft_muse_q4)]:
+            subprocess.run(
+                [str(BIN), "quantize", "--input", str(draft_hf_f32), "--output", str(out_d), "--dtype", qtype],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+        draft_sd_muse_q8 = _load_dequantized_muse_dict(draft_muse_q8 / "model.muse")
+        draft_sd_muse_q4 = _load_dequantized_muse_dict(draft_muse_q4 / "model.muse")
+        draft_sd_gguf_q8 = export_dflash2_gguf(draft_gguf_q8, draft_cfg, draft_sd_f32, "q8_0")
+        draft_sd_gguf_q4 = export_dflash2_gguf(draft_gguf_q4, draft_cfg, draft_sd_f32, "q4_0")
+
+        cases = [
+            ("HF F32", draft_hf_f32, draft_sd_f32, 1e-4),
+            ("HF BF16", draft_hf_bf16, draft_sd_bf16, 2e-3),
+            ("MUSE Q8_0", draft_muse_q8, draft_sd_muse_q8, 2e-2),
+            ("MUSE Q4_0", draft_muse_q4, draft_sd_muse_q4, 2e-2),
+            ("GGUF Q8_0", draft_gguf_q8, draft_sd_gguf_q8, 2e-2),
+            ("GGUF Q4_0", draft_gguf_q4, draft_sd_gguf_q4, 2e-2),
+        ]
+
+        for label, dpath, ref_sd, atol in cases:
+            pt_logits, pt_sel = reference_dflash2_draft(hf_target, draft_cfg, ref_sd, prompt_ids)
+            out_draft = tmpdir / f"draft_{label.replace(' ', '_')}.bin"
+            run_verify([
+                "--model", str(target_dir),
+                "--draft-model", str(dpath),
+                "--mode", "dflash-draft",
+                "--tokens", ",".join(str(x) for x in prompt_ids),
+                "--output", str(out_draft),
+            ])
+            raw = np.fromfile(out_draft, dtype=np.float32)
+            rust_logits = raw[: n_pred * tcfg.vocab_size].reshape(n_pred, tcfg.vocab_size)
+            rust_sel = [int(x) for x in raw[n_pred * tcfg.vocab_size :]]
+            check_close(f"dflash2 draft logits ({label})", pt_logits, rust_logits, atol=atol, min_cos=0.998)
+            assert rust_sel == pt_sel, f"dflash2 CandidateSelector mismatch ({label}): rust={rust_sel} vs pt={pt_sel}"
+            print(f"  [PASS] dflash2 CandidateSelector ({label}): tokens={rust_sel}")
+
+            # Verify 100% lossless greedy speculative decoding vs non-speculative target
+            out_spec = tmpdir / f"spec_{label.replace(' ', '_')}.bin"
+            run_verify([
+                "--model", str(target_dir),
+                "--draft-model", str(dpath),
+                "--mode", "dflash-spec",
+                "--tokens", ",".join(str(x) for x in prompt_ids),
+                "--decode-steps", "12",
+                "--output", str(out_spec),
+            ])
+            spec_tokens = [int(x) for x in np.fromfile(out_spec, dtype=np.float32)]
+            assert spec_tokens == base_tokens, (
+                f"dflash2 speculative greedy mismatch ({label}): spec={spec_tokens} vs base={base_tokens}"
+            )
+            print(f"  [PASS] dflash2 lossless greedy decode ({label}): 12/12 tokens identical")
+
+        # Smoke test CLI `run --draft-model`
+        cli_res = subprocess.run(
+            [
+                str(BIN), "run",
+                "--model", str(target_dir),
+                "--draft-model", str(draft_gguf_q8),
+                "--prompt", "hello",
+                "--max-tokens", "8",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        print(f"  [cli run + dflash2 gguf] succeeded (stderr tail: {cli_res.stderr.strip().splitlines()[-1]})")
+
+
 def main():
     global DEVICE
     parser = argparse.ArgumentParser(description="Cross-verify muse-me against official HuggingFace Transformers.")
@@ -1681,6 +2250,7 @@ def main():
     run_llamacpp_muse_glimmer_gguf_suite()
     run_llamacpp_mmproj_parity_suite()
     run_gguf_q4k_parity_suite()
+    run_dflash2_parity_suite()
     print(f"\nALL CROSS-VERIFICATION SUITES ON {DEVICE.upper()} PASSED!")
 
 

@@ -346,3 +346,269 @@ fn scalar_fallback_matches_simd_end_to_end() {
     let _ = fs::remove_dir_all(&q8_dir);
     let _ = fs::remove_dir_all(&q4_dir);
 }
+
+fn write_synthetic_dflash2_drafter(dir: &Path) {
+    let vocab = 64usize;
+    let hidden = 32usize;
+    let inter = 64usize;
+    let layers = 2usize;
+    let n_heads = 2usize;
+    let n_kv = 2usize;
+    let head_dim = 16usize;
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv * head_dim;
+    let target_layer_ids = [0usize, 1usize];
+    let fc_in = target_layer_ids.len() * hidden;
+    let conv_kernel_size = 2usize;
+    let conv_group_size = 16usize;
+    let n_groups = hidden / conv_group_size;
+    let conv_delta_dim = n_groups * conv_kernel_size;
+    let selector_rank = 32usize;
+    let selector_top_k = 8usize;
+
+    let config_json = format!(
+        r#"{{
+  "architectures": ["DFlash2DraftModel"],
+  "model_type": "qwen3",
+  "hidden_size": {hidden},
+  "intermediate_size": {inter},
+  "num_hidden_layers": {layers},
+  "num_attention_heads": {n_heads},
+  "num_key_value_heads": {n_kv},
+  "head_dim": {head_dim},
+  "rms_norm_eps": 1e-5,
+  "rope_parameters": {{ "rope_theta": 500000.0, "rope_type": "default" }},
+  "vocab_size": {vocab},
+  "max_position_embeddings": 128,
+  "hidden_act": "silu",
+  "attention_bias": false,
+  "tie_word_embeddings": false,
+  "is_causal": false,
+  "num_target_layers": 2,
+  "sliding_window": 3,
+  "use_sliding_window": true,
+  "layer_types": ["sliding_attention", "sliding_attention"],
+  "dflash_config": {{
+    "block_size": 5,
+    "mask_token_id": 63,
+    "target_layer_ids": [0, 1],
+    "conv_kernel_size": {conv_kernel_size},
+    "conv_group_size": {conv_group_size},
+    "selector_rank": {selector_rank},
+    "selector_top_k": {selector_top_k}
+  }}
+}}"#
+    );
+    fs::write(dir.join("config.json"), config_json).unwrap();
+
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    tensors.push((
+        "fc.weight".into(),
+        vec![hidden, fc_in],
+        deterministic_vec(hidden * fc_in, 501, 0.1),
+    ));
+    tensors.push((
+        "hidden_norm.weight".into(),
+        vec![hidden],
+        vec![1.0f32; hidden],
+    ));
+    tensors.push(("norm.weight".into(), vec![hidden], vec![1.0f32; hidden]));
+
+    for l in 0..layers {
+        let base = 600 + (l as u64) * 30;
+        tensors.push((
+            format!("layers.{l}.input_layernorm.weight"),
+            vec![hidden],
+            vec![1.0f32; hidden],
+        ));
+        tensors.push((
+            format!("layers.{l}.post_attention_layernorm.weight"),
+            vec![hidden],
+            vec![1.0f32; hidden],
+        ));
+        tensors.push((
+            format!("layers.{l}.self_attn.q_norm.weight"),
+            vec![head_dim],
+            vec![1.0f32; head_dim],
+        ));
+        tensors.push((
+            format!("layers.{l}.self_attn.k_norm.weight"),
+            vec![head_dim],
+            vec![1.0f32; head_dim],
+        ));
+        tensors.push((
+            format!("layers.{l}.self_attn.q_proj.weight"),
+            vec![q_dim, hidden],
+            deterministic_vec(q_dim * hidden, base + 1, 0.1),
+        ));
+        tensors.push((
+            format!("layers.{l}.self_attn.k_proj.weight"),
+            vec![kv_dim, hidden],
+            deterministic_vec(kv_dim * hidden, base + 2, 0.1),
+        ));
+        tensors.push((
+            format!("layers.{l}.self_attn.v_proj.weight"),
+            vec![kv_dim, hidden],
+            deterministic_vec(kv_dim * hidden, base + 3, 0.1),
+        ));
+        tensors.push((
+            format!("layers.{l}.self_attn.o_proj.weight"),
+            vec![hidden, q_dim],
+            deterministic_vec(hidden * q_dim, base + 4, 0.1),
+        ));
+        tensors.push((
+            format!("layers.{l}.mlp.gate_proj.weight"),
+            vec![inter, hidden],
+            deterministic_vec(inter * hidden, base + 5, 0.1),
+        ));
+        tensors.push((
+            format!("layers.{l}.mlp.up_proj.weight"),
+            vec![inter, hidden],
+            deterministic_vec(inter * hidden, base + 6, 0.1),
+        ));
+        tensors.push((
+            format!("layers.{l}.mlp.down_proj.weight"),
+            vec![hidden, inter],
+            deterministic_vec(hidden * inter, base + 7, 0.1),
+        ));
+        let mut bk = vec![0.0f32; n_groups * conv_kernel_size];
+        for g in 0..n_groups {
+            bk[g * conv_kernel_size] = 1.0;
+            bk[g * conv_kernel_size + 1] = 0.05;
+        }
+        for cname in ["attn_conv", "mlp_conv"] {
+            tensors.push((
+                format!("layers.{l}.{cname}.base_kernel"),
+                vec![n_groups, conv_kernel_size],
+                bk.clone(),
+            ));
+            tensors.push((
+                format!("layers.{l}.{cname}.kernel_projection.weight"),
+                vec![conv_delta_dim, hidden],
+                deterministic_vec(conv_delta_dim * hidden, base + 10, 0.02),
+            ));
+        }
+    }
+
+    tensors.push((
+        "candidate_selector.hidden_projection.weight".into(),
+        vec![selector_rank, hidden],
+        deterministic_vec(selector_rank * hidden, 901, 0.05),
+    ));
+    tensors.push((
+        "candidate_selector.predecessor_codebook".into(),
+        vec![vocab, selector_rank],
+        deterministic_vec(vocab * selector_rank, 902, 0.05),
+    ));
+    tensors.push((
+        "candidate_selector.successor_codebook".into(),
+        vec![vocab, selector_rank],
+        deterministic_vec(vocab * selector_rank, 903, 0.05),
+    ));
+
+    let mut header_parts = Vec::new();
+    let mut payload = Vec::new();
+    for (name, shape, vals) in &tensors {
+        let start = payload.len();
+        for &v in vals {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let end = payload.len();
+        let shape_s = shape
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        header_parts.push(format!(
+            "{}:{{\"dtype\":\"F32\",\"shape\":[{shape_s}],\"data_offsets\":[{start},{end}]}}",
+            json_quote(name)
+        ));
+    }
+    let header_str = format!("{{{}}}", header_parts.join(","));
+    let mut st_bytes = Vec::new();
+    st_bytes.extend_from_slice(&(header_str.len() as u64).to_le_bytes());
+    st_bytes.extend_from_slice(header_str.as_bytes());
+    st_bytes.extend_from_slice(&payload);
+    fs::write(dir.join("model.safetensors"), st_bytes).unwrap();
+}
+
+#[test]
+fn dflash2_speculative_decoding_lossless_parity_across_formats_and_sliding_window() {
+    let target_dir = unique_temp_dir("df_target");
+    let draft_hf = unique_temp_dir("df_draft_hf");
+    let draft_q8 = unique_temp_dir("df_draft_q8");
+    let draft_q4 = unique_temp_dir("df_draft_q4");
+
+    write_synthetic_hf_model(&target_dir);
+    write_synthetic_dflash2_drafter(&draft_hf);
+    quantize_model_dir(&draft_hf, &draft_q8, DType::Q8_0).unwrap();
+    quantize_model_dir(&draft_hf, &draft_q4, DType::Q4_0).unwrap();
+
+    // Baseline autoregressive decode (no drafter)
+    let baseline_model = MuseGlimmerModel::load(&target_dir, Device::Cpu, 2).unwrap();
+    let prompt = [1u32, 10, 20, 30, 40]; // > sliding_window (3)
+    let greedy = SamplingParams {
+        temperature: 0.0,
+        ..SamplingParams::default()
+    };
+    let mut base_sess = baseline_model.new_session(64);
+    let expected = baseline_model
+        .generate_from_tokens(&mut base_sess, &prompt, 12, &greedy, &[], |_| true)
+        .unwrap();
+    assert_eq!(expected.len(), 12);
+
+    // Every drafter format must produce bit-identical greedy tokens to the target model
+    for (label, dpath) in [
+        ("hf-f32", &draft_hf),
+        ("muse-q8_0", &draft_q8),
+        ("muse-q4_0", &draft_q4),
+    ] {
+        let spec_model = MuseGlimmerModel::load_with_options(
+            &target_dir,
+            None,
+            Some(dpath.as_path()),
+            None,
+            Device::Cpu,
+            2,
+        )
+        .unwrap();
+        let d = spec_model.drafter.as_ref().unwrap();
+        assert!(d.has_conv(), "{label}: expected DFlash-2 conv weights");
+        assert!(
+            d.has_candidate_selector(),
+            "{label}: expected DFlash-2 CandidateSelector weights"
+        );
+
+        let mut sess = spec_model.new_session(64);
+        let got = spec_model
+            .generate_from_tokens(&mut sess, &prompt, 12, &greedy, &[], |_| true)
+            .unwrap();
+        assert_eq!(
+            got, expected,
+            "DFlash-2 speculative greedy output mismatch for {label}"
+        );
+        assert!(
+            sess.spec_stats.draft_steps > 0,
+            "{label}: expected at least 1 speculative draft step"
+        );
+
+        // Also exercise stochastic speculative rejection sampling
+        sess.reset();
+        let stoch = SamplingParams {
+            temperature: 0.8,
+            top_k: 16,
+            top_p: 0.9,
+            seed: 123,
+            ..SamplingParams::default()
+        };
+        let got_stoch = spec_model
+            .generate_from_tokens(&mut sess, &prompt, 8, &stoch, &[], |_| true)
+            .unwrap();
+        assert_eq!(got_stoch.len(), 8);
+    }
+
+    let _ = fs::remove_dir_all(&target_dir);
+    let _ = fs::remove_dir_all(&draft_hf);
+    let _ = fs::remove_dir_all(&draft_q8);
+    let _ = fs::remove_dir_all(&draft_q4);
+}

@@ -104,10 +104,11 @@ fn handle_connection(
         }
         ("GET", "/health") => {
             let body = format!(
-                "{{\"status\":\"ok\",\"model\":{},\"backend\":{},\"vision\":{}}}",
+                "{{\"status\":\"ok\",\"model\":{},\"backend\":{},\"vision\":{},\"drafter\":{}}}",
                 json_quote(model_name),
                 json_quote(&model.backend.describe()),
-                model.vision.is_some()
+                model.vision.is_some(),
+                model.drafter.is_some()
             );
             write_response(&mut stream, "200 OK", "application/json", &body)?;
         }

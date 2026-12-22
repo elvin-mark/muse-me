@@ -29,7 +29,10 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 from cross_verify import (  # noqa: E402
     BIN,
+    build_synthetic_dflash2_drafter,
     build_synthetic_model,
+    export_dflash2_gguf,
+    export_dflash2_hf,
     export_standalone_gguf,
     write_minimal_tokenizer,
 )
@@ -74,6 +77,11 @@ def main():
         choices=["hf", "bf16", "muse-q8", "muse-q4", "gguf-q8", "gguf-q4", "all"],
         default="hf",
         help="Checkpoint format to generate (default: hf)",
+    )
+    parser.add_argument(
+        "--with-drafter",
+        action="store_true",
+        help="Also generate a matching dummy DFlash-2 drafter in the same format(s)",
     )
     args = parser.parse_args()
 
@@ -127,10 +135,63 @@ def main():
         export_standalone_gguf(cfg, model, out_root / "muse_dummy_q4_0.gguf", "q4_0")
         target = hf_f32
 
+    draft_target = None
+    if args.with_drafter:
+        cfg_d, _ = build_synthetic_model(dtype=torch.float32)
+        d_cfg, d_sd = build_synthetic_dflash2_drafter(cfg_d, dtype=torch.float32)
+        d_root = out_root / "drafter"
+        if fmt == "hf":
+            export_dflash2_hf(d_root, d_cfg, d_sd, torch.float32)
+            draft_target = d_root
+        elif fmt == "bf16":
+            export_dflash2_hf(d_root, d_cfg, d_sd, torch.bfloat16)
+            draft_target = d_root
+        elif fmt in ("muse-q8", "muse-q4"):
+            ensure_binary()
+            tmp_dhf = d_root / "_tmp_hf"
+            export_dflash2_hf(tmp_dhf, d_cfg, d_sd, torch.float32)
+            qtype = "q8_0" if fmt == "muse-q8" else "q4_0"
+            subprocess.run(
+                [str(BIN), "quantize", "--input", str(tmp_dhf), "--output", str(d_root), "--dtype", qtype],
+                check=True,
+            )
+            for f in tmp_dhf.iterdir():
+                f.unlink()
+            tmp_dhf.rmdir()
+            draft_target = d_root
+        elif fmt in ("gguf-q8", "gguf-q4"):
+            qtype = "q8_0" if fmt == "gguf-q8" else "q4_0"
+            draft_target = out_root / f"dflash2_dummy_{qtype}.gguf"
+            export_dflash2_gguf(draft_target, d_cfg, d_sd, qtype)
+        else:  # all
+            ensure_binary()
+            dhf_f32 = d_root / "hf_f32"
+            dhf_bf16 = d_root / "hf_bf16"
+            dmuse_q8 = d_root / "muse_q8_0"
+            dmuse_q4 = d_root / "muse_q4_0"
+            export_dflash2_hf(dhf_f32, d_cfg, d_sd, torch.float32)
+            export_dflash2_hf(dhf_bf16, d_cfg, d_sd, torch.bfloat16)
+            subprocess.run(
+                [str(BIN), "quantize", "--input", str(dhf_f32), "--output", str(dmuse_q8), "--dtype", "q8_0"],
+                check=True,
+            )
+            subprocess.run(
+                [str(BIN), "quantize", "--input", str(dhf_f32), "--output", str(dmuse_q4), "--dtype", "q4_0"],
+                check=True,
+            )
+            export_dflash2_gguf(d_root / "dflash2_dummy_q8_0.gguf", d_cfg, d_sd, "q8_0")
+            export_dflash2_gguf(d_root / "dflash2_dummy_q4_0.gguf", d_cfg, d_sd, "q4_0")
+            draft_target = dhf_f32
+
     print(f"\nDummy model written to: {target}")
+    if draft_target is not None:
+        print(f"Dummy DFlash2 drafter:  {draft_target}")
     print(f"Sample test image:      {ppm_path}")
     print("\nTry it with:")
-    print(f"  ./target/release/muse-me run   --model {target} --prompt \"hello\" --max-tokens 16")
+    if draft_target is not None:
+        print(f"  ./target/release/muse-me run   --model {target} --draft-model {draft_target} --prompt \"hello\" --max-tokens 16")
+    else:
+        print(f"  ./target/release/muse-me run   --model {target} --prompt \"hello\" --max-tokens 16")
     print(f"  ./target/release/muse-me run   --model {target} --image {ppm_path} --prompt \"describe\" --max-tokens 16")
     print(f"  ./target/release/muse-me repl  --model {target}")
     print(f"  ./target/release/muse-me serve --model {target} --port 8080")

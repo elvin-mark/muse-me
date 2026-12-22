@@ -2243,4 +2243,213 @@ int muse_cuda_vision_attention(
     return 0;
 }
 
+// Online-softmax DFlash block-parallel GQA attention:
+// Each block query attends to cached target context KV `[k_start, ctx_len)` plus
+// all `block_size` block KV entries (non-causal when `is_causal == 0`).
+__global__ void kernel_gqa_dflash(
+    float *__restrict__ out,
+    const float *__restrict__ q,
+    const float *__restrict__ k_blk,
+    const float *__restrict__ v_blk,
+    const float *__restrict__ k_cache,
+    const float *__restrict__ v_cache,
+    int block_size,
+    int ctx_len,
+    int anchor_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int capacity,
+    int sliding_window,
+    int is_sliding,
+    int is_causal,
+    float scale
+) {
+    int lane = threadIdx.x;
+    int t_q = blockIdx.x;
+    int h = blockIdx.y;
+    if (t_q >= block_size || h >= num_heads) return;
+
+    int gqa_group = num_heads / num_kv_heads;
+    int kv_h = h / gqa_group;
+    int q_dim = num_heads * head_dim;
+    int kv_dim = num_kv_heads * head_dim;
+
+    const float *qt = q + static_cast<size_t>(t_q) * q_dim + h * head_dim;
+    float *ot = out + static_cast<size_t>(t_q) * q_dim + h * head_dim;
+
+    float q_reg[4];
+    float acc[4];
+    int n_reg = 0;
+    for (int d = lane; d < head_dim; d += 32) {
+        if (n_reg < 4) {
+            q_reg[n_reg] = qt[d];
+            acc[n_reg] = 0.0f;
+            n_reg++;
+        }
+    }
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    // 1. Attend to cached context KV entries in [k_start, ctx_len)
+    int q_pos = anchor_pos + t_q;
+    int k_start = 0;
+    if (is_sliding && q_pos >= sliding_window) {
+        k_start = q_pos - sliding_window + 1;
+    }
+    if (k_start > ctx_len) k_start = ctx_len;
+
+    for (int pos = k_start; pos < ctx_len; ++pos) {
+        int slot = is_sliding ? (pos % capacity) : pos;
+        const float *kh = k_cache + static_cast<size_t>(slot) * kv_dim + kv_h * head_dim;
+        const float *vh = v_cache + static_cast<size_t>(slot) * kv_dim + kv_h * head_dim;
+        float dot = 0.0f;
+        int r = 0;
+        for (int d = lane; d < head_dim; d += 32) {
+            float qv = (r < 4) ? q_reg[r++] : qt[d];
+            dot += qv * kh[d];
+        }
+        dot = warp_reduce_sum(dot) * scale;
+        float score = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+        float new_max = fmaxf(m_max, score);
+        float alpha = expf(m_max - new_max);
+        float p = expf(score - new_max);
+        l_sum = l_sum * alpha + p;
+        m_max = new_max;
+
+        r = 0;
+        for (int d = lane; d < head_dim; d += 32) {
+            if (r < 4) {
+                acc[r] = acc[r] * alpha + p * vh[d];
+                r++;
+            }
+        }
+    }
+
+    // 2. Attend to block KV entries (bidirectional unless is_causal != 0)
+    int blk_end = is_causal ? (t_q + 1) : block_size;
+    for (int j = 0; j < blk_end; ++j) {
+        const float *kh = k_blk + static_cast<size_t>(j) * kv_dim + kv_h * head_dim;
+        const float *vh = v_blk + static_cast<size_t>(j) * kv_dim + kv_h * head_dim;
+        float dot = 0.0f;
+        int r = 0;
+        for (int d = lane; d < head_dim; d += 32) {
+            float qv = (r < 4) ? q_reg[r++] : qt[d];
+            dot += qv * kh[d];
+        }
+        dot = warp_reduce_sum(dot) * scale;
+        float score = __shfl_sync(0xFFFFFFFFu, dot, 0);
+
+        float new_max = fmaxf(m_max, score);
+        float alpha = expf(m_max - new_max);
+        float p = expf(score - new_max);
+        l_sum = l_sum * alpha + p;
+        m_max = new_max;
+
+        r = 0;
+        for (int d = lane; d < head_dim; d += 32) {
+            if (r < 4) {
+                acc[r] = acc[r] * alpha + p * vh[d];
+                r++;
+            }
+        }
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    int r = 0;
+    for (int d = lane; d < head_dim; d += 32) {
+        if (r < 4) {
+            ot[d] = acc[r] * inv_l;
+            r++;
+        }
+    }
+}
+
+__global__ void kernel_dflash_grouped_conv(
+    float *__restrict__ out,
+    const float *__restrict__ x,
+    const float *__restrict__ base_kernel,
+    const float *__restrict__ delta,
+    int block_size,
+    int hidden_size,
+    int group_size,
+    int kernel_size
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = block_size * hidden_size;
+    if (idx >= total) return;
+
+    int t = idx / hidden_size;
+    int c = idx - t * hidden_size;
+    int g = c / group_size;
+    int num_groups = hidden_size / group_size;
+    const float *d_row = delta + static_cast<size_t>(t) * (num_groups * kernel_size) + g * kernel_size;
+    const float *b_row = base_kernel + static_cast<size_t>(g) * kernel_size;
+
+    float sum = 0.0f;
+    for (int j = 0; j < kernel_size; ++j) {
+        if (t >= j) {
+            float coeff = b_row[j] + d_row[j];
+            sum = fmaf(coeff, x[static_cast<size_t>(t - j) * hidden_size + c], sum);
+        }
+    }
+    out[idx] = sum;
+}
+
+int muse_cuda_gqa_dflash(
+    float *d_out,
+    const float *d_q,
+    const float *d_k_blk,
+    const float *d_v_blk,
+    const float *d_k_cache,
+    const float *d_v_cache,
+    int block_size,
+    int ctx_len,
+    int anchor_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int capacity,
+    int sliding_window,
+    int is_sliding,
+    int is_causal,
+    float scale
+) {
+    if (block_size <= 0 || num_heads <= 0 || num_kv_heads <= 0 || head_dim <= 0 || head_dim > 128) {
+        return -1;
+    }
+    dim3 block(32, 1);
+    dim3 grid(block_size, num_heads);
+    kernel_gqa_dflash<<<grid, block, 0, g_stream>>>(
+        d_out, d_q, d_k_blk, d_v_blk, d_k_cache, d_v_cache,
+        block_size, ctx_len, anchor_pos, num_heads, num_kv_heads, head_dim,
+        capacity, sliding_window, is_sliding, is_causal, scale
+    );
+    return 0;
+}
+
+int muse_cuda_dflash_grouped_conv(
+    float *d_out,
+    const float *d_x,
+    const float *d_base_kernel,
+    const float *d_delta,
+    int block_size,
+    int hidden_size,
+    int group_size,
+    int kernel_size
+) {
+    int total = block_size * hidden_size;
+    if (total <= 0 || group_size <= 0 || kernel_size <= 0) {
+        return -1;
+    }
+    int blocks = (total + 255) / 256;
+    kernel_dflash_grouped_conv<<<blocks, 256, 0, g_stream>>>(
+        d_out, d_x, d_base_kernel, d_delta,
+        block_size, hidden_size, group_size, kernel_size
+    );
+    return 0;
+}
+
 } // extern "C"

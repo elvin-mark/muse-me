@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use crate::config::{MuseGlimmerConfig, TextConfig, TextLayerType, VisionConfig, VisionLayerType};
+use crate::config::{
+    DFlashConfig, MuseGlimmerConfig, TextConfig, TextLayerType, VisionConfig, VisionLayerType,
+};
 use crate::error::{Error, Result};
 use crate::tensor::DType;
 use crate::tokenizer::Tokenizer;
@@ -311,6 +313,22 @@ pub fn map_gguf_tensor_name(name: &str) -> Option<String> {
         "token_embd.weight" => return Some("embed_tokens.weight".into()),
         "output_norm.weight" => return Some("norm.weight".into()),
         "output.weight" => return Some("lm_head.weight".into()),
+        "dflash.fc.weight" | "fc.weight" => return Some("fc.weight".into()),
+        "dflash.hidden_norm.weight" | "hidden_norm.weight" => {
+            return Some("hidden_norm.weight".into())
+        }
+        "dflash.candidate_selector.hidden_projection.weight"
+        | "candidate_selector.hidden_projection.weight" => {
+            return Some("candidate_selector.hidden_projection.weight".into())
+        }
+        "dflash.candidate_selector.predecessor_codebook"
+        | "candidate_selector.predecessor_codebook" => {
+            return Some("candidate_selector.predecessor_codebook".into())
+        }
+        "dflash.candidate_selector.successor_codebook"
+        | "candidate_selector.successor_codebook" => {
+            return Some("candidate_selector.successor_codebook".into())
+        }
         "v.patch_embd.weight" => {
             return Some("model.vision_tower.patch_embedder.patch_embedding.weight".into())
         }
@@ -350,6 +368,14 @@ pub fn map_gguf_tensor_name(name: &str) -> Option<String> {
                 "ffn_up.weight" => "mlp.up_proj.weight",
                 "ffn_down.weight" => "mlp.down_proj.weight",
                 "post_ffw_norm.weight" => "post_feedforward_layernorm.weight",
+                "attn_conv.base_kernel" => "attn_conv.base_kernel",
+                "attn_conv.kernel_projection.weight" | "attn_conv_proj.weight" => {
+                    "attn_conv.kernel_projection.weight"
+                }
+                "mlp_conv.base_kernel" => "mlp_conv.base_kernel",
+                "mlp_conv.kernel_projection.weight" | "mlp_conv_proj.weight" => {
+                    "mlp_conv.kernel_projection.weight"
+                }
                 _ => return None,
             };
             return Some(format!("layers.{layer_s}.{mapped}"));
@@ -650,6 +676,123 @@ pub fn config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<MuseGlimmer
         video_token_id,
         out_hidden_size,
         projector_hidden_size,
+    })
+}
+
+/// Extract `DFlashConfig` from GGUF metadata when no `config.json` is present.
+pub fn dflash_config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<DFlashConfig> {
+    let arch = meta
+        .get("general.architecture")
+        .and_then(GgufValue::as_str)
+        .unwrap_or("dflash2");
+
+    let get_u = |suffix: &str| -> Option<usize> {
+        meta.get(&format!("{arch}.{suffix}"))
+            .or_else(|| meta.get(&format!("dflash.{suffix}")))
+            .or_else(|| meta.get(&format!("qwen3.{suffix}")))
+            .and_then(GgufValue::as_usize)
+    };
+    let get_f = |suffix: &str| -> Option<f32> {
+        meta.get(&format!("{arch}.{suffix}"))
+            .or_else(|| meta.get(&format!("dflash.{suffix}")))
+            .or_else(|| meta.get(&format!("qwen3.{suffix}")))
+            .and_then(GgufValue::as_f32)
+    };
+
+    let vocab_size = get_u("vocab_size")
+        .or_else(|| {
+            meta.get("tokenizer.ggml.tokens")
+                .and_then(GgufValue::as_array)
+                .map(<[GgufValue]>::len)
+        })
+        .unwrap_or(202_048);
+    let hidden_size = get_u("embedding_length").unwrap_or(6656);
+    let intermediate_size = get_u("feed_forward_length").unwrap_or(19_968);
+    let num_hidden_layers = get_u("block_count").unwrap_or(5);
+    let num_attention_heads = get_u("attention.head_count").unwrap_or(32);
+    let num_key_value_heads = get_u("attention.head_count_kv").unwrap_or(8);
+    let head_dim = get_u("attention.key_length").unwrap_or(128);
+    let max_position_embeddings = get_u("context_length").unwrap_or(1_048_576);
+    let rms_norm_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-5);
+    let rope_theta = get_f("rope.freq_base").unwrap_or(500_000.0);
+    let sliding_window = get_u("attention.sliding_window").unwrap_or(2048);
+    let use_sliding_window = meta
+        .get("dflash.use_sliding_window")
+        .or_else(|| meta.get(&format!("{arch}.use_sliding_window")))
+        .and_then(GgufValue::as_bool)
+        .unwrap_or(true);
+
+    let layer_types: Vec<TextLayerType> = if let Some(arr) = meta
+        .get(&format!("{arch}.attention.sliding_window_pattern"))
+        .or_else(|| meta.get("dflash.layer_types"))
+        .and_then(GgufValue::as_array)
+    {
+        arr.iter()
+            .map(|v| {
+                if v.as_str() == Some("full_attention")
+                    || v.as_u64() == Some(0)
+                    || v.as_bool() == Some(false)
+                {
+                    TextLayerType::FullAttention
+                } else {
+                    TextLayerType::SlidingAttention
+                }
+            })
+            .collect()
+    } else if use_sliding_window {
+        vec![TextLayerType::SlidingAttention; num_hidden_layers]
+    } else {
+        vec![TextLayerType::FullAttention; num_hidden_layers]
+    };
+
+    let block_size = get_u("block_size").unwrap_or(16).max(2);
+    let mask_token_id = get_u("mask_token_id").unwrap_or(201_818) as u32;
+    let num_target_layers = get_u("num_target_layers").unwrap_or(52);
+    let target_layer_ids: Vec<usize> = meta
+        .get("dflash.target_layer_ids")
+        .or_else(|| meta.get(&format!("{arch}.target_layer_ids")))
+        .and_then(GgufValue::as_array)
+        .map(|arr| arr.iter().filter_map(GgufValue::as_usize).collect())
+        .filter(|v: &Vec<usize>| !v.is_empty())
+        .unwrap_or_else(|| vec![1, 13, 25, 37, 49]);
+
+    let conv_kernel_size = get_u("conv_kernel_size").unwrap_or(2);
+    let conv_group_size = get_u("conv_group_size").unwrap_or(16);
+    let selector_rank = get_u("selector_rank").unwrap_or(256);
+    let selector_top_k = get_u("selector_top_k").unwrap_or(16);
+    let output_multiplier = get_f("output_multiplier").or_else(|| get_f("logit_scale"));
+    let final_logit_softcapping = get_f("final_logit_softcapping");
+    let rope_interleaved = meta
+        .get("dflash.rope_interleaved")
+        .and_then(GgufValue::as_bool)
+        .unwrap_or(false);
+
+    Ok(DFlashConfig {
+        vocab_size,
+        hidden_size,
+        intermediate_size,
+        num_hidden_layers,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        max_position_embeddings,
+        rms_norm_eps,
+        rope_theta,
+        sliding_window,
+        use_sliding_window,
+        layer_types,
+        is_causal: false,
+        num_target_layers,
+        block_size,
+        mask_token_id,
+        target_layer_ids,
+        conv_kernel_size,
+        conv_group_size,
+        selector_rank,
+        selector_top_k,
+        output_multiplier,
+        final_logit_softcapping,
+        rope_interleaved,
     })
 }
 

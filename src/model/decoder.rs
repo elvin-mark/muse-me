@@ -146,6 +146,14 @@ fn apply_rope_dynamic(
     }
 }
 
+/// Optional hidden-state tap for speculative drafters (e.g., DFlash / DFlash-2).
+pub struct HiddenTap<'a> {
+    /// 0-based target layer indices whose post-layer hidden states are captured.
+    pub layer_ids: &'a [usize],
+    /// Output buffer of shape `[seq_len, layer_ids.len() * hidden_size]` (token-major).
+    pub out: &'a mut Vec<f32>,
+}
+
 /// Reusable scratch buffers to avoid heap allocations during decode steps.
 pub struct DecoderScratch {
     pub x: Vec<f32>,
@@ -362,6 +370,27 @@ impl TextDecoder {
         start_pos: usize,
         out_logits: &mut [f32],
     ) -> Result<()> {
+        self.forward_tokens_ext(
+            cfg, store, backend, kv, gpu_kv, scratch, tokens, start_pos, out_logits, false, None,
+        )
+    }
+
+    /// Extended forward pass for token IDs with optional all-position logits and hidden-state tap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_ext(
+        &self,
+        cfg: &TextConfig,
+        store: &SafetensorsStore,
+        backend: &Backend,
+        kv: &mut KvCache,
+        gpu_kv: Option<&mut GpuKvCache>,
+        scratch: &mut DecoderScratch,
+        tokens: &[u32],
+        start_pos: usize,
+        out_logits: &mut [f32],
+        all_logits: bool,
+        tap: Option<&mut HiddenTap<'_>>,
+    ) -> Result<()> {
         if tokens.is_empty() {
             return Err(Error::Model("empty token sequence".into()));
         }
@@ -369,7 +398,8 @@ impl TextDecoder {
         scratch.ensure(cfg, seq_len, start_pos + seq_len);
         self.embed_tokens(cfg, store, backend, tokens, &mut scratch.x)?;
         self.forward_hidden(
-            cfg, store, backend, kv, gpu_kv, scratch, seq_len, start_pos, out_logits,
+            cfg, store, backend, kv, gpu_kv, scratch, seq_len, start_pos, out_logits, all_logits,
+            tap,
         )
     }
 
@@ -388,14 +418,44 @@ impl TextDecoder {
         start_pos: usize,
         out_logits: &mut [f32],
     ) -> Result<()> {
+        self.forward_embeddings_ext(
+            cfg, store, backend, kv, gpu_kv, scratch, embeddings, seq_len, start_pos, out_logits,
+            false, None,
+        )
+    }
+
+    /// Extended forward pass for pre-computed embeddings with optional all-position logits and hidden-state tap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_embeddings_ext(
+        &self,
+        cfg: &TextConfig,
+        store: &SafetensorsStore,
+        backend: &Backend,
+        kv: &mut KvCache,
+        gpu_kv: Option<&mut GpuKvCache>,
+        scratch: &mut DecoderScratch,
+        embeddings: &[f32],
+        seq_len: usize,
+        start_pos: usize,
+        out_logits: &mut [f32],
+        all_logits: bool,
+        tap: Option<&mut HiddenTap<'_>>,
+    ) -> Result<()> {
         if seq_len == 0 || embeddings.len() != seq_len * cfg.hidden_size {
             return Err(Error::Model("invalid input embeddings shape".into()));
         }
         scratch.ensure(cfg, seq_len, start_pos + seq_len);
         scratch.x.copy_from_slice(embeddings);
         self.forward_hidden(
-            cfg, store, backend, kv, gpu_kv, scratch, seq_len, start_pos, out_logits,
+            cfg, store, backend, kv, gpu_kv, scratch, seq_len, start_pos, out_logits, all_logits,
+            tap,
         )
+    }
+
+    /// Expose the resolved `lm_head` tensor handle (for drafters sharing the target LM head).
+    #[inline]
+    pub fn lm_head_handle(&self) -> TensorHandle {
+        self.lm_head_handle
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -410,17 +470,39 @@ impl TextDecoder {
         seq_len: usize,
         start_pos: usize,
         out_logits: &mut [f32],
+        all_logits: bool,
+        mut tap: Option<&mut HiddenTap<'_>>,
     ) -> Result<()> {
+        let h = cfg.hidden_size;
+        if let Some(ref mut t) = tap {
+            t.out.resize(seq_len * t.layer_ids.len() * h, 0.0);
+        }
+
         let mut start_layer = 0usize;
         if let (Some(ref cuda), Some(gkv)) = (&backend.cuda, gpu_kv) {
-            match cuda.forward_decoder(
-                cfg,
-                gkv,
-                &mut scratch.x,
-                seq_len,
-                start_pos,
-                out_logits,
-            )? {
+            let outcome = match tap.as_deref_mut() {
+                Some(t) => cuda.forward_decoder_ext(
+                    cfg,
+                    gkv,
+                    &mut scratch.x,
+                    seq_len,
+                    start_pos,
+                    out_logits,
+                    all_logits,
+                    Some((t.layer_ids, t.out.as_mut_slice())),
+                )?,
+                None => cuda.forward_decoder_ext(
+                    cfg,
+                    gkv,
+                    &mut scratch.x,
+                    seq_len,
+                    start_pos,
+                    out_logits,
+                    all_logits,
+                    None,
+                )?,
+            };
+            match outcome {
                 GpuForwardOutcome::Complete => {
                     kv.set_current_pos(start_pos + seq_len);
                     return Ok(());
@@ -432,7 +514,6 @@ impl TextDecoder {
         }
 
         let cpu = &backend.cpu;
-        let h = cfg.hidden_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
@@ -705,34 +786,77 @@ impl TextDecoder {
                 cfg.norms_precentered,
             );
             scalar::vec_add_inplace(&mut scratch.x, &scratch.norm_x);
+
+            // Capture tapped hidden states for speculative drafter if requested.
+            if let Some(ref mut t) = tap {
+                let n_taps = t.layer_ids.len();
+                let stride = n_taps * h;
+                for (slot, &tid) in t.layer_ids.iter().enumerate() {
+                    if tid == l {
+                        for tok in 0..seq_len {
+                            let dst = tok * stride + slot * h;
+                            let src = tok * h;
+                            t.out[dst..dst + h].copy_from_slice(&scratch.x[src..src + h]);
+                        }
+                    }
+                }
+            }
         }
 
         kv.set_current_pos(start_pos + seq_len);
 
-        // Final standard (non-centered) RMSNorm on last token
-        let last_x = &scratch.x[(seq_len - 1) * h..seq_len * h];
-        let last_norm = &mut scratch.norm_x[..h];
-        scalar::rmsnorm(last_norm, last_x, &self.final_norm, 1, h, cfg.rms_norm_eps);
-
-        // LM head (or tied embed_tokens.weight)
         let w_lm = store.view(self.lm_head_handle);
-        cpu.gemm(
-            &mut out_logits[..cfg.vocab_size],
-            last_norm,
-            &w_lm,
-            None,
-            1,
-            cfg.vocab_size,
-            h,
-        );
+        if all_logits {
+            // Final standard RMSNorm + LM head + softcap for ALL `seq_len` positions
+            scalar::rmsnorm(
+                &mut scratch.norm_x[..seq_len * h],
+                &scratch.x[..seq_len * h],
+                &self.final_norm,
+                seq_len,
+                h,
+                cfg.rms_norm_eps,
+            );
+            let total_logits = seq_len * cfg.vocab_size;
+            cpu.gemm(
+                &mut out_logits[..total_logits],
+                &scratch.norm_x[..seq_len * h],
+                &w_lm,
+                None,
+                seq_len,
+                cfg.vocab_size,
+                h,
+            );
+            parallel_logit_softcap(
+                cpu,
+                &mut out_logits[..total_logits],
+                cfg.output_multiplier,
+                cfg.final_logit_softcapping,
+            );
+        } else {
+            // Final standard (non-centered) RMSNorm on last token
+            let last_x = &scratch.x[(seq_len - 1) * h..seq_len * h];
+            let last_norm = &mut scratch.norm_x[..h];
+            scalar::rmsnorm(last_norm, last_x, &self.final_norm, 1, h, cfg.rms_norm_eps);
 
-        // Pre-scale by output_multiplier and apply Gemma-style tanh softcap (parallelized)
-        parallel_logit_softcap(
-            cpu,
-            &mut out_logits[..cfg.vocab_size],
-            cfg.output_multiplier,
-            cfg.final_logit_softcapping,
-        );
+            // LM head (or tied embed_tokens.weight)
+            cpu.gemm(
+                &mut out_logits[..cfg.vocab_size],
+                last_norm,
+                &w_lm,
+                None,
+                1,
+                cfg.vocab_size,
+                h,
+            );
+
+            // Pre-scale by output_multiplier and apply Gemma-style tanh softcap (parallelized)
+            parallel_logit_softcap(
+                cpu,
+                &mut out_logits[..cfg.vocab_size],
+                cfg.output_multiplier,
+                cfg.final_logit_softcapping,
+            );
+        }
         Ok(())
     }
 }

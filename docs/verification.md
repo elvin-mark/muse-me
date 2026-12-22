@@ -34,3 +34,7 @@ Expected tolerances:
 - **Q8_0 (`.muse`)**: `max_abs_err < 1e-4` vs. dequantized HF (`cos_sim = 1.000000`), `cos_sim >= 0.998` vs. unquantized FP32
 - **Q4_0 (`.muse`)**: `max_abs_err < 1e-4` vs. dequantized HF (`cos_sim = 1.000000`), `cos_sim >= 0.90` vs. unquantized FP32
 - **Standalone GGUF v3 (`Q8_0` & `Q4_0`)**: `max_abs_err < 1e-4` vs. dequantized HF (`cos_sim = 1.000000`, 100% argmax match) with no external `config.json` or `tokenizer.json`
+- **DFlash-2 Drafter (`HF F32`, `HF BF16`, `.muse Q8_0/Q4_0`, standalone `.gguf Q8_0/Q4_0`)**:
+  - Draft-block logits match PyTorch `DFlash2DraftModel` reference (`max_abs_err < 1e-4` for F32, `cos_sim > 0.99999` across all quantized formats)
+  - Exact `CandidateSelector` drafted token match across all 6 formats
+  - 100% lossless token-for-token greedy speculative decoding parity against non-speculative target decoding (including across sliding-window ring-buffer wraparound boundaries)

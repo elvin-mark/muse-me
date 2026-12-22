@@ -238,6 +238,39 @@ int muse_cuda_vision_attention(
     float scale
 );
 
+// DFlash / DFlash-2 block-parallel GQA attention over cached context KV + current block KV.
+int muse_cuda_gqa_dflash(
+    float *d_out,
+    const float *d_q,
+    const float *d_k_blk,
+    const float *d_v_blk,
+    const float *d_k_cache,
+    const float *d_v_cache,
+    int block_size,
+    int ctx_len,
+    int anchor_pos,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int capacity,
+    int sliding_window,
+    int is_sliding,
+    int is_causal,
+    float scale
+);
+
+// DFlash-2 causal dynamic grouped depthwise convolution across `block_size` tokens.
+int muse_cuda_dflash_grouped_conv(
+    float *d_out,
+    const float *d_x,
+    const float *d_base_kernel,
+    const float *d_delta,
+    int block_size,
+    int hidden_size,
+    int group_size,
+    int kernel_size
+);
+
 #ifdef __cplusplus
 }
 #endif

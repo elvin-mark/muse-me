@@ -1,6 +1,7 @@
 //! High-level `MuseGlimmerModel` engine combining decoder, vision tower, KV cache, and generation.
 
 pub mod decoder;
+pub mod dflash;
 pub mod kv_cache;
 pub mod sampler;
 pub mod vision;
@@ -11,12 +12,21 @@ use crate::config::MuseGlimmerConfig;
 use crate::error::{Error, Result};
 use crate::kernels::cuda::GpuKvCache;
 use crate::kernels::{Backend, Device};
-use crate::model::decoder::{DecoderScratch, TextDecoder};
+use crate::model::decoder::{DecoderScratch, HiddenTap, TextDecoder};
+use crate::model::dflash::{DFlashDrafter, DFlashSession};
 use crate::model::kv_cache::KvCache;
 use crate::model::sampler::{apply_repeat_penalty, sample_token, Rng, SamplingParams};
 use crate::model::vision::VisionEncoder;
 use crate::safetensors::SafetensorsStore;
 use crate::tokenizer::Tokenizer;
+
+/// Cumulative speculative decoding telemetry for a session.
+#[derive(Debug, Clone, Default)]
+pub struct SpecDecodeStats {
+    pub draft_steps: usize,
+    pub drafted_tokens: usize,
+    pub accepted_tokens: usize,
+}
 
 /// Complete loaded Muse-Glimmer-1.5-30B inference engine.
 pub struct MuseGlimmerModel {
@@ -25,15 +35,20 @@ pub struct MuseGlimmerModel {
     pub backend: Backend,
     pub decoder: TextDecoder,
     pub vision: Option<VisionEncoder>,
+    pub drafter: Option<DFlashDrafter>,
     pub tokenizer: Option<Tokenizer>,
 }
 
-/// Per-session mutable state (KV cache + scratch workspace).
+/// Per-session mutable state (KV cache + scratch workspace + optional DFlash drafter state).
 pub struct InferenceSession {
     pub kv: KvCache,
     pub gpu_kv: Option<GpuKvCache>,
     pub scratch: DecoderScratch,
     pub logits: Vec<f32>,
+    pub dflash: Option<DFlashSession>,
+    pub verify_logits: Vec<f32>,
+    pub tap_buf: Vec<f32>,
+    pub spec_stats: SpecDecodeStats,
 }
 
 impl InferenceSession {
@@ -47,16 +62,28 @@ impl InferenceSession {
             .and_then(|(n_gpu, _, _)| {
                 GpuKvCache::new(&model.config.text, n_gpu, initial_full_cap).ok()
             });
+        let dflash = model
+            .drafter
+            .as_ref()
+            .map(|d| DFlashSession::new(d, &model.backend, initial_full_cap));
         Self {
             kv: KvCache::new(&model.config.text, initial_full_cap),
             gpu_kv,
             scratch: DecoderScratch::new(),
             logits: vec![0.0f32; model.config.text.vocab_size],
+            dflash,
+            verify_logits: Vec::new(),
+            tap_buf: Vec::new(),
+            spec_stats: SpecDecodeStats::default(),
         }
     }
 
     pub fn reset(&mut self) {
         self.kv.reset();
+        if let Some(ref mut ds) = self.dflash {
+            ds.reset();
+        }
+        self.spec_stats = SpecDecodeStats::default();
     }
 }
 
@@ -71,6 +98,18 @@ impl MuseGlimmerModel {
     pub fn load_with_mmproj(
         model_path: &Path,
         mmproj_path: Option<&Path>,
+        device: Device,
+        num_threads: usize,
+    ) -> Result<Self> {
+        Self::load_with_options(model_path, mmproj_path, None, None, device, num_threads)
+    }
+
+    /// Load a Muse-Glimmer model with optional `mmproj` vision projector and optional DFlash / DFlash-2 drafter.
+    pub fn load_with_options(
+        model_path: &Path,
+        mmproj_path: Option<&Path>,
+        draft_model_path: Option<&Path>,
+        draft_tokens: Option<usize>,
         device: Device,
         num_threads: usize,
     ) -> Result<Self> {
@@ -114,6 +153,18 @@ impl MuseGlimmerModel {
             None
         };
 
+        let drafter = match draft_model_path {
+            Some(dp) => Some(DFlashDrafter::load(
+                dp,
+                &config.text,
+                &store,
+                &decoder,
+                &backend,
+                draft_tokens,
+            )?),
+            None => None,
+        };
+
         let tok_path = base_dir.join("tokenizer.json");
         let tokenizer = if tok_path.is_file() {
             Some(Tokenizer::from_file(&tok_path)?)
@@ -129,6 +180,7 @@ impl MuseGlimmerModel {
             backend,
             decoder,
             vision,
+            drafter,
             tokenizer,
         })
     }
@@ -145,17 +197,38 @@ impl MuseGlimmerModel {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<&'a [f32]> {
-        self.decoder.forward_tokens(
-            &self.config.text,
-            &self.store,
-            &self.backend,
-            &mut session.kv,
-            session.gpu_kv.as_mut(),
-            &mut session.scratch,
-            tokens,
-            start_pos,
-            &mut session.logits,
-        )?;
+        if let (Some(ref drafter), Some(ref mut ds)) = (&self.drafter, &mut session.dflash) {
+            let mut tap = HiddenTap {
+                layer_ids: &drafter.config.target_layer_ids,
+                out: &mut session.tap_buf,
+            };
+            self.decoder.forward_tokens_ext(
+                &self.config.text,
+                &self.store,
+                &self.backend,
+                &mut session.kv,
+                session.gpu_kv.as_mut(),
+                &mut session.scratch,
+                tokens,
+                start_pos,
+                &mut session.logits,
+                false,
+                Some(&mut tap),
+            )?;
+            ds.push_context_features(&session.tap_buf, tokens.len(), start_pos);
+        } else {
+            self.decoder.forward_tokens(
+                &self.config.text,
+                &self.store,
+                &self.backend,
+                &mut session.kv,
+                session.gpu_kv.as_mut(),
+                &mut session.scratch,
+                tokens,
+                start_pos,
+                &mut session.logits,
+            )?;
+        }
         Ok(&session.logits)
     }
 
@@ -177,18 +250,40 @@ impl MuseGlimmerModel {
         seq_len: usize,
         start_pos: usize,
     ) -> Result<&'a [f32]> {
-        self.decoder.forward_embeddings(
-            &self.config.text,
-            &self.store,
-            &self.backend,
-            &mut session.kv,
-            session.gpu_kv.as_mut(),
-            &mut session.scratch,
-            embeddings,
-            seq_len,
-            start_pos,
-            &mut session.logits,
-        )?;
+        if let (Some(ref drafter), Some(ref mut ds)) = (&self.drafter, &mut session.dflash) {
+            let mut tap = HiddenTap {
+                layer_ids: &drafter.config.target_layer_ids,
+                out: &mut session.tap_buf,
+            };
+            self.decoder.forward_embeddings_ext(
+                &self.config.text,
+                &self.store,
+                &self.backend,
+                &mut session.kv,
+                session.gpu_kv.as_mut(),
+                &mut session.scratch,
+                embeddings,
+                seq_len,
+                start_pos,
+                &mut session.logits,
+                false,
+                Some(&mut tap),
+            )?;
+            ds.push_context_features(&session.tap_buf, seq_len, start_pos);
+        } else {
+            self.decoder.forward_embeddings(
+                &self.config.text,
+                &self.store,
+                &self.backend,
+                &mut session.kv,
+                session.gpu_kv.as_mut(),
+                &mut session.scratch,
+                embeddings,
+                seq_len,
+                start_pos,
+                &mut session.logits,
+            )?;
+        }
         Ok(&session.logits)
     }
 
@@ -328,6 +423,16 @@ impl MuseGlimmerModel {
     where
         F: FnMut(u32) -> bool,
     {
+        if self.drafter.is_some() && session.dflash.is_some() && max_new_tokens > 1 {
+            return self.run_speculative_decode_loop(
+                session,
+                max_new_tokens,
+                params,
+                stop_tokens,
+                on_token,
+            );
+        }
+
         let mut rng = Rng::new(params.seed);
         let mut generated = Vec::with_capacity(max_new_tokens);
         let eos = self.config.text.eos_token_id;
@@ -356,4 +461,364 @@ impl MuseGlimmerModel {
         }
         Ok(generated)
     }
+
+    fn run_speculative_decode_loop<F>(
+        &self,
+        session: &mut InferenceSession,
+        max_new_tokens: usize,
+        params: &SamplingParams,
+        stop_tokens: &[u32],
+        on_token: &mut F,
+    ) -> Result<Vec<u32>>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let drafter = self
+            .drafter
+            .as_ref()
+            .expect("drafter checked before speculative decode");
+        let mut rng = Rng::new(params.seed);
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        let eos = self.config.text.eos_token_id;
+        let max_pos = self.config.text.max_position_embeddings;
+        let vocab = self.config.text.vocab_size;
+        let h = self.config.text.hidden_size;
+        let feat_stride = drafter.config.target_layer_ids.len() * h;
+
+        // 1. Sample initial anchor token from prefill logits
+        apply_repeat_penalty(
+            &mut session.logits,
+            &generated,
+            params.repeat_penalty,
+            params.repeat_last_n,
+        );
+        let mut anchor_tok = sample_token(&mut session.logits, params, &mut rng);
+        if anchor_tok == eos || stop_tokens.contains(&anchor_tok) {
+            return Ok(generated);
+        }
+        generated.push(anchor_tok);
+        if !on_token(anchor_tok) {
+            return Ok(generated);
+        }
+
+        let mut verify_tokens = Vec::with_capacity(drafter.config.block_size);
+        let mut p_probs = Vec::new();
+        let mut q_probs = Vec::new();
+
+        // 2. Parallel draft -> parallel target verify -> lossless accept/reject loop
+        while generated.len() < max_new_tokens {
+            let anchor_pos = session.kv.current_pos();
+            if anchor_pos >= max_pos {
+                break;
+            }
+            let remaining = max_new_tokens - generated.len();
+            if remaining == 1 || anchor_pos + 2 > max_pos {
+                // Only 1 token left in budget: plain single-token decode avoids extra draft work
+                self.decode_step(session, anchor_tok, anchor_pos)?;
+                apply_repeat_penalty(
+                    &mut session.logits,
+                    &generated,
+                    params.repeat_penalty,
+                    params.repeat_last_n,
+                );
+                let next_tok = sample_token(&mut session.logits, params, &mut rng);
+                if next_tok != eos && !stop_tokens.contains(&next_tok) {
+                    generated.push(next_tok);
+                    let _ = on_token(next_tok);
+                }
+                break;
+            }
+
+            let max_ring_block = if self
+                .config
+                .text
+                .layer_types
+                .contains(&crate::config::TextLayerType::SlidingAttention)
+            {
+                self.config.text.sliding_window.max(2)
+            } else {
+                usize::MAX
+            };
+            let block_size = drafter
+                .effective_block_size(remaining)
+                .min(max_pos - anchor_pos)
+                .min(max_ring_block);
+            let n_draft = block_size - 1;
+
+            // Draft `n_draft` tokens in parallel from anchor + pending target context
+            let draft_tokens = {
+                let ds = session.dflash.as_mut().expect("dflash session present");
+                drafter.draft_block(
+                    ds,
+                    &self.config.text,
+                    &self.store,
+                    &self.decoder,
+                    &self.backend,
+                    anchor_tok,
+                    anchor_pos,
+                    block_size,
+                )?
+            };
+
+            verify_tokens.clear();
+            verify_tokens.push(anchor_tok);
+            verify_tokens.extend_from_slice(&draft_tokens);
+
+            // Snapshot sliding-window KV slots before speculative verify writes to them
+            let cpu_snap = session.kv.snapshot_sliding_slots(anchor_pos, block_size);
+            let gpu_snap = match session.gpu_kv.as_ref() {
+                Some(gkv) => Some(gkv.snapshot_sliding_slots(anchor_pos, block_size)?),
+                None => None,
+            };
+
+            // Verify all `block_size` tokens in a single target forward pass, capturing logits & taps
+            session.verify_logits.resize(block_size * vocab, 0.0);
+            {
+                let mut tap = HiddenTap {
+                    layer_ids: &drafter.config.target_layer_ids,
+                    out: &mut session.tap_buf,
+                };
+                self.decoder.forward_tokens_ext(
+                    &self.config.text,
+                    &self.store,
+                    &self.backend,
+                    &mut session.kv,
+                    session.gpu_kv.as_mut(),
+                    &mut session.scratch,
+                    &verify_tokens,
+                    anchor_pos,
+                    &mut session.verify_logits,
+                    true,
+                    Some(&mut tap),
+                )?;
+            }
+
+            // Lossless verification
+            let mut n_accepted = 0usize;
+            let mut next_anchor: Option<u32> = None;
+            let mut stopped = false;
+
+            for (i, &cand) in draft_tokens.iter().enumerate() {
+                let row = &mut session.verify_logits[i * vocab..(i + 1) * vocab];
+                apply_repeat_penalty(row, &generated, params.repeat_penalty, params.repeat_last_n);
+
+                let accepted = if params.temperature <= 1e-6 {
+                    let target_tok = sample_token(row, params, &mut rng);
+                    if target_tok == cand {
+                        true
+                    } else {
+                        if target_tok == eos || stop_tokens.contains(&target_tok) {
+                            stopped = true;
+                        } else {
+                            generated.push(target_tok);
+                            if !on_token(target_tok) {
+                                stopped = true;
+                            } else {
+                                next_anchor = Some(target_tok);
+                            }
+                        }
+                        false
+                    }
+                } else {
+                    // Exact speculative rejection sampling (Leviathan et al.)
+                    compute_filtered_probs(row, params, &mut p_probs);
+                    let draft_row = &session.dflash.as_ref().unwrap().scratch.draft_logits
+                        [i * vocab..(i + 1) * vocab];
+                    compute_temperature_probs(draft_row, params.temperature, &mut q_probs);
+                    let p_c = p_probs[cand as usize];
+                    let q_c = q_probs[cand as usize];
+                    let accept_prob = if q_c <= 0.0 {
+                        if p_c > 0.0 { 1.0 } else { 0.0 }
+                    } else {
+                        (p_c / q_c).min(1.0)
+                    };
+                    if rng.next_f32() < accept_prob {
+                        true
+                    } else {
+                        let corr = sample_residual_distribution(&p_probs, &q_probs, &mut rng);
+                        if corr == eos || stop_tokens.contains(&corr) {
+                            stopped = true;
+                        } else {
+                            generated.push(corr);
+                            if !on_token(corr) {
+                                stopped = true;
+                            } else {
+                                next_anchor = Some(corr);
+                            }
+                        }
+                        false
+                    }
+                };
+
+                if accepted {
+                    if cand == eos || stop_tokens.contains(&cand) {
+                        stopped = true;
+                        break;
+                    }
+                    generated.push(cand);
+                    n_accepted += 1;
+                    if !on_token(cand) || generated.len() >= max_new_tokens {
+                        stopped = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            // If all `n_draft` tokens were accepted, sample the bonus token from position `n_draft`
+            if !stopped && n_accepted == n_draft && generated.len() < max_new_tokens {
+                let bonus_row =
+                    &mut session.verify_logits[n_draft * vocab..(n_draft + 1) * vocab];
+                apply_repeat_penalty(
+                    bonus_row,
+                    &generated,
+                    params.repeat_penalty,
+                    params.repeat_last_n,
+                );
+                let bonus = sample_token(bonus_row, params, &mut rng);
+                if bonus == eos || stop_tokens.contains(&bonus) {
+                    stopped = true;
+                } else {
+                    generated.push(bonus);
+                    if !on_token(bonus) {
+                        stopped = true;
+                    } else {
+                        next_anchor = Some(bonus);
+                    }
+                }
+            }
+
+            // Roll back target KV cache to keep only `anchor_tok` + `n_accepted` accepted draft tokens
+            let keep_len = 1 + n_accepted;
+            let keep_pos = anchor_pos + keep_len;
+            session.kv.rollback_to(keep_pos, &cpu_snap);
+            if let (Some(gkv), Some(gsnap)) = (session.gpu_kv.as_mut(), gpu_snap.as_ref()) {
+                gkv.rollback_to(keep_pos, gsnap)?;
+            }
+
+            // Push the accepted tokens' tapped target features into the drafter's pending context
+            if let Some(ref mut ds) = session.dflash {
+                ds.push_context_features(
+                    &session.tap_buf[..keep_len * feat_stride],
+                    keep_len,
+                    anchor_pos,
+                );
+            }
+
+            session.spec_stats.draft_steps += 1;
+            session.spec_stats.drafted_tokens += n_draft;
+            session.spec_stats.accepted_tokens += n_accepted;
+
+            if stopped {
+                break;
+            }
+            match next_anchor {
+                Some(tok) => anchor_tok = tok,
+                None => break,
+            }
+        }
+
+        Ok(generated)
+    }
+}
+
+fn compute_temperature_probs(logits: &[f32], temperature: f32, out: &mut Vec<f32>) {
+    out.resize(logits.len(), 0.0);
+    let inv_t = 1.0 / temperature.max(1e-6);
+    let max_v = logits
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f64;
+    for (dst, &v) in out.iter_mut().zip(logits.iter()) {
+        let e = ((v - max_v) * inv_t).exp();
+        *dst = e;
+        sum += e as f64;
+    }
+    if sum > 0.0 {
+        let inv_s = (1.0 / sum) as f32;
+        for v in out.iter_mut() {
+            *v *= inv_s;
+        }
+    }
+}
+
+fn compute_filtered_probs(logits: &[f32], params: &SamplingParams, out: &mut Vec<f32>) {
+    let vocab = logits.len();
+    out.clear();
+    out.resize(vocab, 0.0);
+    let inv_t = 1.0 / params.temperature.max(1e-6);
+    let mut indexed: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| (i, v * inv_t))
+        .collect();
+    if params.top_k > 0 && params.top_k < indexed.len() {
+        let k = params.top_k;
+        indexed.select_nth_unstable_by(k, |a, b| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        indexed.truncate(k);
+    }
+    indexed.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let max_l = indexed.first().map_or(0.0, |x| x.1);
+    let mut sum = 0.0f64;
+    for item in &mut indexed {
+        item.1 = (item.1 - max_l).exp();
+        sum += item.1 as f64;
+    }
+    if sum <= 0.0 {
+        if let Some(&(id, _)) = indexed.first() {
+            out[id] = 1.0;
+        }
+        return;
+    }
+    let inv_s = (1.0 / sum) as f32;
+    let mut cum = 0.0f32;
+    let mut kept_sum = 0.0f64;
+    let mut keep_n = indexed.len();
+    for (idx, item) in indexed.iter_mut().enumerate() {
+        item.1 *= inv_s;
+        cum += item.1;
+        kept_sum += item.1 as f64;
+        if params.top_p > 0.0 && params.top_p < 1.0 && cum >= params.top_p {
+            keep_n = idx + 1;
+            break;
+        }
+    }
+    let renorm = (1.0 / kept_sum) as f32;
+    for &(id, p) in &indexed[..keep_n] {
+        out[id] = p * renorm;
+    }
+}
+
+fn sample_residual_distribution(p: &[f32], q: &[f32], rng: &mut Rng) -> u32 {
+    let mut sum = 0.0f64;
+    for (&pi, &qi) in p.iter().zip(q.iter()) {
+        let d = (pi - qi).max(0.0);
+        sum += d as f64;
+    }
+    if sum <= 0.0 {
+        // Fallback: sample directly from p
+        let r = rng.next_f32();
+        let mut acc = 0.0f32;
+        for (i, &pi) in p.iter().enumerate() {
+            acc += pi;
+            if r <= acc {
+                return i as u32;
+            }
+        }
+        return (p.len() - 1) as u32;
+    }
+    let target = (rng.next_f32() as f64) * sum;
+    let mut acc = 0.0f64;
+    for (i, (&pi, &qi)) in p.iter().zip(q.iter()).enumerate() {
+        acc += (pi - qi).max(0.0) as f64;
+        if target <= acc {
+            return i as u32;
+        }
+    }
+    (p.len() - 1) as u32
 }

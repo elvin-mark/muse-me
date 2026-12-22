@@ -40,7 +40,7 @@ fn should_quantize(name: &str, shape: &[usize]) -> bool {
     if cols == 0 || !cols.is_multiple_of(32) || rows * cols < 1024 {
         return false;
     }
-    if name.contains("position_embedding_table") {
+    if name.contains("position_embedding_table") || name.contains("base_kernel") {
         return false;
     }
     true

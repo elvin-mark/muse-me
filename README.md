@@ -9,7 +9,8 @@ A **zero-dependency** Rust inference engine optimized specifically for Meta's **
 - **Complete Muse-Glimmer-1.5-30B architecture** —
   - Language decoder: weightless embedding RMSNorm, centered `(1 + w)` pre/post-attention and pre/post-FFN RMSNorms (`rms_norm_eps` & `post_norm_eps`), decoupled `head_dim`, GQA (`32/2`), scaleless QK-norm + `qk_scale_factor`, per-layer NeoX RoPE / NoPE (`[Local, Local, Local, Global]`), bounded ring-buffer sliding-window KV cache, sigmoid output gate, SwiGLU MLP, final standard RMSNorm, `output_multiplier`, and tanh logit softcapping.
   - Multimodal perception pipeline: `smart_resize`, bilinear RGB resize/normalization, temporal frame padding, 3D patchification, ViT-G/14 encoder with bilinear positional embedding interpolation, 2D axial vision RoPE, alternating window/full attention, `merge_size × merge_size` pixel shuffle, 2-layer GELU vision adapter, vision projection, and weightless `perception_emb_norm`.
-- **Cross-verified against official HuggingFace `transformers`** — numerical parity verified across text prefill/decode, vision tower, image+text, video+text, and raw RGB preprocessing in both `F32` and `BF16`.
+- **DFlash / DFlash-2 Speculative Decoding (`--draft-model`)** — native CPU & CUDA support for Meta's companion `DFlash2DraftModel` (`meta-models/Muse-Glimmer-1.5-30B-assistant`) across HuggingFace safetensors, `.muse` (`Q8_0`/`Q4_0`), and `.gguf` checkpoints, including multi-layer target feature tapping, persistent context KV injection, non-causal block-parallel GQA, causal dynamic grouped local convolutions (`DFlashGroupedConv`), low-rank bilinear `CandidateSelector`, and lossless verification with sliding-window KV rollback.
+- **Cross-verified against official HuggingFace `transformers`** — numerical parity verified across text prefill/decode, vision tower, image+text, video+text, raw RGB preprocessing, and DFlash-2 drafting/speculative decoding in `F32`, `BF16`, `.muse` (`Q8_0`/`Q4_0`), and `.gguf` (`Q8_0`/`Q4_0`/`Q4_K`).
 
 ## Quick Start
 
@@ -33,6 +34,13 @@ cargo build --release --features cuda
 # Text-only
 ./target/release/muse-me run \
   --model /path/to/Muse-Glimmer-1.5-30B \
+  --prompt "Explain grouped-query attention in two sentences." \
+  --max-tokens 128
+
+# Speculative decoding with DFlash-2 drafter
+./target/release/muse-me run \
+  --model /path/to/Muse-Glimmer-1.5-30B \
+  --draft-model /path/to/Muse-Glimmer-1.5-30B-assistant \
   --prompt "Explain grouped-query attention in two sentences." \
   --max-tokens 128
 
@@ -80,7 +88,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 python3 scripts/cross_verify.py
 
 # Generate a persistent dummy model (hf, bf16, muse-q8, muse-q4, gguf-q8, gguf-q4, or all)
-python3 scripts/make_dummy_model.py --out ./dummy-muse --format all
+# Add --with-drafter to also export a matching dummy DFlash-2 drafter
+python3 scripts/make_dummy_model.py --out ./dummy-muse --format all --with-drafter
 ```
 
 ## Documentation

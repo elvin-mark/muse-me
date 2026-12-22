@@ -47,6 +47,8 @@ fn print_usage() {
          COMMON OPTIONS:\n\
            --model <DIR|FILE>     Path to model directory (safetensors/muse/gguf) or .gguf file\n\
            --mmproj <FILE>        Optional mmproj .gguf file for multimodal vision support\n\
+           --draft-model <PATH>   Optional DFlash / DFlash-2 drafter (HF dir, .muse dir, or .gguf)\n\
+           --draft-tokens <N>     Optional draft tokens per block (default: block_size - 1)\n\
            --device <cpu|cuda:N>  Execution device (default: cpu)\n\
            --threads <N>          CPU worker threads (default: auto)\n\
            --max-tokens <N>       Maximum new tokens to generate (default: 128)\n\
@@ -87,6 +89,8 @@ fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
 fn cmd_run(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mmproj_path: Option<PathBuf> = None;
+    let mut draft_model_path: Option<PathBuf> = None;
+    let mut draft_tokens: Option<usize> = None;
     let mut prompt = String::new();
     let mut image_path: Option<PathBuf> = None;
     let mut device = Device::Cpu;
@@ -100,6 +104,16 @@ fn cmd_run(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--model" | "-m" => model_dir = Some(PathBuf::from(next_arg(args, &mut i, "--model")?)),
             "--mmproj" => mmproj_path = Some(PathBuf::from(next_arg(args, &mut i, "--mmproj")?)),
+            "--draft-model" => {
+                draft_model_path = Some(PathBuf::from(next_arg(args, &mut i, "--draft-model")?))
+            }
+            "--draft-tokens" => {
+                draft_tokens = Some(
+                    next_arg(args, &mut i, "--draft-tokens")?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --draft-tokens".into()))?,
+                );
+            }
             "--prompt" | "-p" => prompt = next_arg(args, &mut i, "--prompt")?.to_string(),
             "--image" | "-i" => {
                 image_path = Some(PathBuf::from(next_arg(args, &mut i, "--image")?))
@@ -148,16 +162,27 @@ fn cmd_run(args: &[String]) -> Result<()> {
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
     let t0 = Instant::now();
-    let model = MuseGlimmerModel::load_with_mmproj(&model_dir, mmproj_path.as_deref(), device, threads)?;
+    let model = MuseGlimmerModel::load_with_options(
+        &model_dir,
+        mmproj_path.as_deref(),
+        draft_model_path.as_deref(),
+        draft_tokens,
+        device,
+        threads,
+    )?;
     let tok = model
         .tokenizer
         .as_ref()
         .ok_or_else(|| Error::Tokenizer("tokenizer.json not found in model directory".into()))?;
     eprintln!(
-        "Loaded model in {:.2}s on {} (vision: {})",
+        "Loaded model in {:.2}s on {} (vision: {}, drafter: {})",
         t0.elapsed().as_secs_f64(),
         model.backend.describe(),
-        if model.vision.is_some() { "enabled" } else { "none" }
+        if model.vision.is_some() { "enabled" } else { "none" },
+        match model.drafter.as_ref() {
+            Some(d) => format!("dflash2(block={}, draft={})", d.config.block_size, d.max_draft_tokens),
+            None => "none".to_string(),
+        }
     );
 
     let mut stop_tokens = Vec::new();
@@ -266,6 +291,15 @@ fn cmd_run(args: &[String]) -> Result<()> {
             "[prefill: {} tokens in {:.2}s ({:.2} tok/s) | decode: {} tokens in {:.2}s ({:.2} tok/s)]",
             prompt_token_count, prefill_dt, prefill_tps, gen.len(), decode_dt, decode_tps
         );
+        if session.spec_stats.draft_steps > 0 {
+            let s = &session.spec_stats;
+            let rate = 100.0 * s.accepted_tokens as f64 / s.drafted_tokens.max(1) as f64;
+            let mean_len = (s.accepted_tokens + s.draft_steps) as f64 / s.draft_steps as f64;
+            eprintln!(
+                "[dflash: {} steps, {}/{} accepted ({:.1}%), mean accepted+bonus={:.2} tok/step]",
+                s.draft_steps, s.accepted_tokens, s.drafted_tokens, rate, mean_len
+            );
+        }
     } else {
         eprintln!("[generated 0 tokens in {:.2}s]", total_dt);
     }
@@ -275,6 +309,8 @@ fn cmd_run(args: &[String]) -> Result<()> {
 fn cmd_repl(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mmproj_path: Option<PathBuf> = None;
+    let mut draft_model_path: Option<PathBuf> = None;
+    let mut draft_tokens: Option<usize> = None;
     let mut device = Device::Cpu;
     let mut threads = 0usize;
     let mut max_tokens = 256usize;
@@ -288,6 +324,16 @@ fn cmd_repl(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--model" | "-m" => model_dir = Some(PathBuf::from(next_arg(args, &mut i, "--model")?)),
             "--mmproj" => mmproj_path = Some(PathBuf::from(next_arg(args, &mut i, "--mmproj")?)),
+            "--draft-model" => {
+                draft_model_path = Some(PathBuf::from(next_arg(args, &mut i, "--draft-model")?))
+            }
+            "--draft-tokens" => {
+                draft_tokens = Some(
+                    next_arg(args, &mut i, "--draft-tokens")?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --draft-tokens".into()))?,
+                );
+            }
             "--device" => device = parse_device(next_arg(args, &mut i, "--device")?)?,
             "--threads" => {
                 threads = next_arg(args, &mut i, "--threads")?
@@ -310,7 +356,14 @@ fn cmd_repl(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
-    let model = MuseGlimmerModel::load_with_mmproj(&model_dir, mmproj_path.as_deref(), device, threads)?;
+    let model = MuseGlimmerModel::load_with_options(
+        &model_dir,
+        mmproj_path.as_deref(),
+        draft_model_path.as_deref(),
+        draft_tokens,
+        device,
+        threads,
+    )?;
     let tok = model
         .tokenizer
         .as_ref()
@@ -426,6 +479,8 @@ fn cmd_repl(args: &[String]) -> Result<()> {
 fn cmd_serve(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mmproj_path: Option<PathBuf> = None;
+    let mut draft_model_path: Option<PathBuf> = None;
+    let mut draft_tokens: Option<usize> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port = 8080u16;
     let mut model_name = "Muse-Glimmer-1.5-30B".to_string();
@@ -437,6 +492,16 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--model" | "-m" => model_dir = Some(PathBuf::from(next_arg(args, &mut i, "--model")?)),
             "--mmproj" => mmproj_path = Some(PathBuf::from(next_arg(args, &mut i, "--mmproj")?)),
+            "--draft-model" => {
+                draft_model_path = Some(PathBuf::from(next_arg(args, &mut i, "--draft-model")?))
+            }
+            "--draft-tokens" => {
+                draft_tokens = Some(
+                    next_arg(args, &mut i, "--draft-tokens")?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --draft-tokens".into()))?,
+                );
+            }
             "--host" => host = next_arg(args, &mut i, "--host")?.to_string(),
             "--port" => {
                 port = next_arg(args, &mut i, "--port")?
@@ -456,9 +521,11 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
-    let model = Arc::new(MuseGlimmerModel::load_with_mmproj(
+    let model = Arc::new(MuseGlimmerModel::load_with_options(
         &model_dir,
         mmproj_path.as_deref(),
+        draft_model_path.as_deref(),
+        draft_tokens,
         device,
         threads,
     )?);
@@ -519,6 +586,8 @@ fn cmd_quantize(args: &[String]) -> Result<()> {
 fn cmd_verify(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mmproj_path: Option<PathBuf> = None;
+    let mut draft_model_path: Option<PathBuf> = None;
+    let mut draft_tokens: Option<usize> = None;
     let mut mode = String::new();
     let mut input_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
@@ -534,6 +603,16 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "--model" => model_dir = Some(PathBuf::from(next_arg(args, &mut i, "--model")?)),
             "--mmproj" => mmproj_path = Some(PathBuf::from(next_arg(args, &mut i, "--mmproj")?)),
+            "--draft-model" => {
+                draft_model_path = Some(PathBuf::from(next_arg(args, &mut i, "--draft-model")?))
+            }
+            "--draft-tokens" => {
+                draft_tokens = Some(
+                    next_arg(args, &mut i, "--draft-tokens")?
+                        .parse()
+                        .map_err(|_| Error::InvalidArg("invalid --draft-tokens".into()))?,
+                );
+            }
             "--mode" => mode = next_arg(args, &mut i, "--mode")?.to_string(),
             "--input" => input_path = Some(PathBuf::from(next_arg(args, &mut i, "--input")?)),
             "--output" => output_path = Some(PathBuf::from(next_arg(args, &mut i, "--output")?)),
@@ -559,9 +638,11 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
     let output_path =
         output_path.ok_or_else(|| Error::InvalidArg("--output is required".into()))?;
-    let model = MuseGlimmerModel::load_with_mmproj(
+    let model = MuseGlimmerModel::load_with_options(
         &model_dir,
         mmproj_path.as_deref(),
+        draft_model_path.as_deref(),
+        draft_tokens,
         device,
         threads,
     )?;
@@ -646,6 +727,67 @@ fn cmd_verify(args: &[String]) -> Result<()> {
             let rgb = fs::read(&in_path)?;
             let (embeds, _, _) = model.encode_video_rgb(&rgb, dims[0], dims[1], dims[2])?;
             write_f32_bin(&output_path, &embeds)?;
+        }
+        "dflash-draft" => {
+            let tokens = parse_u32_csv(
+                tokens_csv
+                    .as_deref()
+                    .ok_or_else(|| Error::InvalidArg("--tokens required for dflash-draft".into()))?,
+            )?;
+            let drafter = model
+                .drafter
+                .as_ref()
+                .ok_or_else(|| Error::InvalidArg("--draft-model required for dflash-draft".into()))?;
+            let mut session = model.new_session(tokens.len() + drafter.config.block_size + 16);
+            model.prefill_tokens(&mut session, &tokens, 0)?;
+            let anchor = argmax(&session.logits);
+            let anchor_pos = session.kv.current_pos();
+            let block_size = drafter.config.block_size;
+            let drafted = {
+                let ds = session.dflash.as_mut().unwrap();
+                drafter.draft_block(
+                    ds,
+                    &model.config.text,
+                    &model.store,
+                    &model.decoder,
+                    &model.backend,
+                    anchor,
+                    anchor_pos,
+                    block_size,
+                )?
+            };
+            let n_pred = block_size - 1;
+            let vocab = model.config.text.vocab_size;
+            let mut payload = Vec::with_capacity(n_pred * vocab + n_pred);
+            payload.extend_from_slice(
+                &session.dflash.as_ref().unwrap().scratch.draft_logits[..n_pred * vocab],
+            );
+            for tid in drafted {
+                payload.push(tid as f32);
+            }
+            write_f32_bin(&output_path, &payload)?;
+        }
+        "dflash-spec" => {
+            let tokens = parse_u32_csv(
+                tokens_csv
+                    .as_deref()
+                    .ok_or_else(|| Error::InvalidArg("--tokens required for dflash-spec".into()))?,
+            )?;
+            let mut session = model.new_session(tokens.len() + decode_steps + 32);
+            let params = SamplingParams {
+                temperature: 0.0,
+                ..SamplingParams::default()
+            };
+            let gen = model.generate_from_tokens(
+                &mut session,
+                &tokens,
+                decode_steps.max(1),
+                &params,
+                &[],
+                |_| true,
+            )?;
+            let out_f32: Vec<f32> = gen.into_iter().map(|t| t as f32).collect();
+            write_f32_bin(&output_path, &out_f32)?;
         }
         other => return Err(Error::InvalidArg(format!("unknown verify mode '{other}'"))),
     }

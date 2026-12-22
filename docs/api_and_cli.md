@@ -9,7 +9,10 @@ muse-me run --model <DIR> --prompt <TEXT> [OPTIONS]
 ```
 
 Options:
-- `--model, -m <DIR>`: HuggingFace model directory
+- `--model, -m <DIR|FILE>`: Model directory (safetensors/muse/gguf) or standalone `.gguf` file
+- `--mmproj <FILE>`: Optional `mmproj` GGUF file for multimodal vision support
+- `--draft-model <PATH>`: Optional DFlash / DFlash-2 drafter (HF directory, `.muse` directory, or `.gguf` file)
+- `--draft-tokens <N>`: Optional number of draft tokens per speculative block (default: `block_size - 1`)
 - `--prompt, -p <TEXT>`: Input prompt
 - `--image, -i <PATH>`: Optional PPM (`P6`/`P3`) or 24/32-bit BMP image
 - `--device <cpu|cuda:N>`: Target device (default `cpu`)
@@ -25,7 +28,7 @@ Options:
 ### `repl` — Interactive Multi-Turn Chat
 
 ```bash
-muse-me repl --model <DIR> [--temperature 0.7] [--max-tokens 256]
+muse-me repl --model <DIR> [--draft-model <PATH>] [--temperature 0.7] [--max-tokens 256]
 ```
 
 Reuses the KV cache across turns. Supported commands:
@@ -48,12 +51,12 @@ Writes a 64-byte-aligned `model.muse` checkpoint (block-quantizing eligible 2D p
 ### `serve` — OpenAI-Compatible HTTP/1.1 + SSE Server
 
 ```bash
-muse-me serve --model <DIR> --host 127.0.0.1 --port 8080 --model-name Muse-Glimmer-1.5-30B
+muse-me serve --model <DIR> [--draft-model <PATH>] --host 127.0.0.1 --port 8080 --model-name Muse-Glimmer-1.5-30B
 ```
 
 #### Endpoints
 
-- **`GET /health`** — Returns server status, active backend, and vision availability.
+- **`GET /health`** — Returns server status, active backend, vision availability, and drafter availability.
 - **`GET /v1/models`** — Returns OpenAI model list JSON.
 - **`POST /v1/completions`** — Legacy text completions (`prompt`, `max_tokens`, `temperature`, `top_p`, `stream`).
 - **`POST /v1/chat/completions`** — Chat completions (`messages`, `max_tokens`, `temperature`, `top_p`, `stream`).

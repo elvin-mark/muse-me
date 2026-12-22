@@ -15,7 +15,8 @@
 | `src/threadpool.rs` | Persistent condvar-synchronized worker thread pool (`parallel_for`) |
 | `src/kernels/` | Compute backend abstraction (`cpu.rs`, `simd_x86.rs`, `simd_arm.rs`, `scalar.rs`, `cuda.rs`) |
 | `src/model/kv_cache.rs` | Hybrid KV cache: bounded ring buffer (`sliding_window`) for local layers, dynamic buffer for global layers |
-| `src/model/decoder.rs` | Muse-Glimmer language decoder prefill & decode forward pass |
+| `src/model/decoder.rs` | Muse-Glimmer language decoder prefill, decode, hidden-state tapping (`HiddenTap`), and multi-token verification |
+| `src/model/dflash.rs` | DFlash / DFlash-2 block-diffusion drafter (`DFlash2DraftModel`), `DFlashGroupedConv`, and `CandidateSelector` |
 | `src/model/vision.rs` | ViT-G/14 vision encoder, pixel shuffle, vision adapter, projection, and RGB image/video preprocessing |
 | `src/model/sampler.rs` | Greedy, temperature, top-k, top-p (nucleus), and repetition penalty sampling |
 | `src/tokenizer.rs` | Byte-level BPE tokenizer (`tokenizer.json`) + Muse-Glimmer chat template |
@@ -58,3 +59,17 @@ For each token sequence (or pre-computed multimodal embeddings):
    - `vision_adapter`: `gelu(fc2(gelu(fc1(x))))`
    - `vision_projection` -> weightless `perception_emb_norm` (`text.rms_norm_eps`)
 4. **Splicing**: Projected vision embeddings replace `<|patch|>` / `<|video|>` placeholders directly in the decoder input embedding sequence.
+
+## DFlash / DFlash-2 Speculative Decoding
+
+When `--draft-model` is provided, `MuseGlimmerModel` runs a lossless parallel draft-and-verify loop:
+
+1. **Target Feature Tapping**: During prefill and target verification, post-layer residual hidden states at `target_layer_ids` (e.g., `[1, 13, 25, 37, 49]`) are captured into a token-major buffer `[N, M * H]`.
+2. **Draft Block Proposal (`src/model/dflash.rs`)**:
+   - Newly accepted target features are projected via `fc` + `hidden_norm` and injected into each draft layer's persistent KV cache (`k_proj`, `v_proj`, `k_norm`, RoPE).
+   - The anchor token followed by `block_size - 1` `[MASK]` tokens is embedded (reusing target `embed_tokens` + weightless RMSNorm when not duplicated) and processed in one non-causal block-parallel forward pass across the 5 Qwen3-style draft layers (with optional DFlash-2 `DFlashGroupedConv` on attention and MLP outputs).
+   - Final RMSNorm + shared/local `lm_head` + softcap produce unary draft logits for masked positions `1..block_size`; DFlash-2's low-rank bilinear `CandidateSelector` then selects a coherent candidate sequence over the top-`selector_top_k` tokens per slot.
+3. **Target Verification & Sliding-Window KV Rollback**:
+   - Before verifying the `block_size` tokens in a single batched target forward pass, overwritten sliding-window ring-buffer slots are snapshotted (`KvRollbackSnapshot` / `GpuKvRollbackSnapshot`).
+   - Greedy decoding enforces exact token match; stochastic decoding (`temperature > 0`) applies exact Leviathan-style rejection sampling with residual distribution `norm(max(0, p - q))`.
+   - Rejected positions are rolled back (restoring any snapshotted sliding-window ring slots), and only accepted tokens' tapped target features are queued into the drafter's context KV cache.

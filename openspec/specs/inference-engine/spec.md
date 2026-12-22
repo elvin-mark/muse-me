@@ -82,3 +82,12 @@ The verification suite MUST cross-verify standalone `Q4_K` GGUF checkpoints (inc
 #### Scenario: Standalone `Q4_K` GGUF cross-verification
 - **WHEN** `scripts/cross_verify.py` exports a synthetic Muse-Glimmer model with `Q4_K` super-blocks (`ggml_type = 12`) and evaluates prefill + multi-step decode
 - **THEN** the engine's logits match HuggingFace `transformers` dequantized weights with `cos_sim > 0.995` and identical argmax tokens at every step.
+
+### Requirement: DFlash / DFlash-2 Speculative Decoding Drafter Support
+The engine MUST support optional `DFlashDraftModel` and `DFlash2DraftModel` speculative decoding drafters across both CPU and CUDA (`--features cuda`) backends and across HuggingFace safetensors (`F32`/`BF16`/`F16`), quantized `.muse` (`Q8_0`/`Q4_0`), and standalone `.gguf` v2/v3 (`Q8_0`/`Q4_0`) checkpoints, exposed via `--draft-model <PATH>` and `--draft-tokens <N>` on `run`, `repl`, `serve`, and `verify`.
+
+The drafter implementation MUST support multi-layer target hidden-state tapping at `target_layer_ids`, `fc` + `hidden_norm` context projection, persistent drafter context KV injection, non-causal block-parallel GQA attention with QK-norm/RoPE/sliding-window, DFlash-2 causal dynamic grouped local convolutions (`DFlashGroupedConv`), DFlash-2 low-rank bilinear candidate path selection (`CandidateSelector`), and lossless target verification (exact greedy parity and stochastic rejection sampling) with sliding-window ring-buffer KV rollback.
+
+#### Scenario: DFlash-2 cross-validation and lossless speculative parity across all formats
+- **WHEN** `scripts/cross_verify.py` evaluates a synthetic `DFlash2DraftModel` exported to HF `F32`, HF `BF16`, `.muse` `Q8_0`/`Q4_0`, and standalone `.gguf` v3 `Q8_0`/`Q4_0`
+- **THEN** the draft-block logits match the PyTorch `DFlash2DraftModel` reference (`max_abs_err < 1e-4` for F32, `cos_sim > 0.998` across all quantized formats), `CandidateSelector` selects identical drafted token IDs, and speculative greedy decoding produces 100% token-for-token identical output to standard non-speculative target decoding (including across sliding-window wraparound boundaries).

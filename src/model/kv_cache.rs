@@ -67,6 +67,14 @@ impl LayerCache {
     }
 }
 
+/// Snapshot of overwritten sliding-window ring-buffer slots for lossless speculative rollback.
+pub struct KvRollbackSnapshot {
+    start_pos: usize,
+    count: usize,
+    /// Per-layer `(layer_idx, saved_k, saved_v)` where each buffer has `count * kv_dim` floats.
+    saved: Vec<(usize, Vec<f32>, Vec<f32>)>,
+}
+
 /// Multi-layer hybrid KV cache for Muse-Glimmer.
 pub struct KvCache {
     layers: Vec<LayerCache>,
@@ -139,6 +147,60 @@ impl KvCache {
     #[inline]
     pub fn v_at(&self, layer: usize, pos: usize) -> &[f32] {
         self.layers[layer].v_at(pos)
+    }
+
+    /// Snapshot sliding-window ring-buffer slots that will be overwritten by writing `count`
+    /// tokens starting at `start_pos`. Only captures data when wraparound actually occurs.
+    pub fn snapshot_sliding_slots(&self, start_pos: usize, count: usize) -> KvRollbackSnapshot {
+        let mut saved = Vec::new();
+        if count == 0 || start_pos + count <= self.sliding_window {
+            return KvRollbackSnapshot {
+                start_pos,
+                count,
+                saved,
+            };
+        }
+        for (l, lc) in self.layers.iter().enumerate() {
+            if !lc.is_sliding {
+                continue;
+            }
+            let kv_dim = lc.kv_dim;
+            let mut k_buf = vec![0.0f32; count * kv_dim];
+            let mut v_buf = vec![0.0f32; count * kv_dim];
+            for j in 0..count {
+                let s = lc.slot(start_pos + j);
+                let src = s * kv_dim;
+                let dst = j * kv_dim;
+                k_buf[dst..dst + kv_dim].copy_from_slice(&lc.k[src..src + kv_dim]);
+                v_buf[dst..dst + kv_dim].copy_from_slice(&lc.v[src..src + kv_dim]);
+            }
+            saved.push((l, k_buf, v_buf));
+        }
+        KvRollbackSnapshot {
+            start_pos,
+            count,
+            saved,
+        }
+    }
+
+    /// Roll back KV cache to `new_pos`, restoring any sliding-window ring slots that were
+    /// overwritten by rejected speculative tokens in `[new_pos, start_pos + count)`.
+    pub fn rollback_to(&mut self, new_pos: usize, snapshot: &KvRollbackSnapshot) {
+        if new_pos < snapshot.start_pos + snapshot.count {
+            let keep = new_pos.saturating_sub(snapshot.start_pos);
+            for (l, k_buf, v_buf) in &snapshot.saved {
+                let lc = &mut self.layers[*l];
+                let kv_dim = lc.kv_dim;
+                for j in keep..snapshot.count {
+                    let s = lc.slot(snapshot.start_pos + j);
+                    let dst = s * kv_dim;
+                    let src = j * kv_dim;
+                    lc.k[dst..dst + kv_dim].copy_from_slice(&k_buf[src..src + kv_dim]);
+                    lc.v[dst..dst + kv_dim].copy_from_slice(&v_buf[src..src + kv_dim]);
+                }
+            }
+        }
+        self.current_pos = new_pos;
     }
 }
 

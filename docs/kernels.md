@@ -27,6 +27,10 @@ Compiled conditionally with `--features cuda` via `build.rs` (`nvcc -O3 --use_fa
   - Captures the entire VRAM-resident decode step (`seq_len == 1`) into a per-session `cudaGraphExec_t` (re-capturing transparently if a full-attention KV cache grows), collapsing 600+ per-token kernel launches into **1 `cudaGraphLaunch()`** with async `d_x`/`d_pos` H2D and single `d_logits` D2H.
 - **Automatic VRAM-Budgeted Layer Placement**:
   - Queries `cudaMemGetInfo` at load time, pre-uploads whole decoder layers (`0..n_gpu_layers`) and `lm_head` within free VRAM headroom, and falls back cleanly to the CPU backend for any tail layers that exceed VRAM without evicting cached GPU weights.
+- **DFlash / DFlash-2 GPU Speculative Decoding Kernels**:
+  - `muse_cuda_gqa_dflash`: online-softmax block-parallel GQA kernel attending over persistent target context KV cache + bidirectional current block KV.
+  - `muse_cuda_dflash_grouped_conv`: causal dynamic grouped depthwise convolution kernel for DFlash-2's `attn_conv` and `mlp_conv` layers.
+  - Full VRAM-resident drafter execution (`prepare_dflash` / `forward_dflash`) alongside GPU hidden-state tapping, multi-token verification logits, and `GpuKvCache` sliding-window rollback snapshots.
 
 ### Building & Running on Any CUDA Machine
 

@@ -8,7 +8,7 @@
 //! - Per-session CUDA Graph capture & single-launch replay for decode (`seq_len == 1`)
 //! - Automatic VRAM-budgeted layer pre-upload (`cudaMemGetInfo`) with clean CPU tail fallback
 
-use crate::config::{TextConfig, TextLayerType};
+use crate::config::{DFlashConfig, TextConfig, TextLayerType};
 use crate::error::{Error, Result};
 use crate::tensor::{DType, TensorView};
 
@@ -217,6 +217,36 @@ mod ffi {
             num_heads: i32,
             head_dim: i32,
             scale: f32,
+        ) -> i32;
+        pub fn muse_cuda_vec_add(d_dst: *mut f32, d_src: *const f32, n: i32) -> i32;
+        pub fn muse_cuda_gqa_dflash(
+            d_out: *mut f32,
+            d_q: *const f32,
+            d_k_blk: *const f32,
+            d_v_blk: *const f32,
+            d_k_cache: *const f32,
+            d_v_cache: *const f32,
+            block_size: i32,
+            ctx_len: i32,
+            anchor_pos: i32,
+            num_heads: i32,
+            num_kv_heads: i32,
+            head_dim: i32,
+            capacity: i32,
+            sliding_window: i32,
+            is_sliding: i32,
+            is_causal: i32,
+            scale: f32,
+        ) -> i32;
+        pub fn muse_cuda_dflash_grouped_conv(
+            d_out: *mut f32,
+            d_x: *const f32,
+            d_base_kernel: *const f32,
+            d_delta: *const f32,
+            block_size: i32,
+            hidden_size: i32,
+            group_size: i32,
+            kernel_size: i32,
         ) -> i32;
     }
 }
@@ -486,7 +516,7 @@ impl GpuDecoderScratch {
         })
     }
 
-    fn ensure(&mut self, cfg: &TextConfig, seq_len: usize) -> Result<()> {
+    fn ensure(&mut self, cfg: &TextConfig, seq_len: usize, logits_rows: usize) -> Result<()> {
         let f32_b = std::mem::size_of::<f32>();
         let h = cfg.hidden_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -494,6 +524,7 @@ impl GpuDecoderScratch {
         let inter = cfg.intermediate_size;
         let max_q8_elems = h.max(q_dim).max(inter);
         let q8_bytes = max_q8_elems.div_ceil(32) * Q8_1_BLOCK_BYTES;
+        let logits_elems = logits_rows.max(1) * cfg.vocab_size;
 
         let mut realloc = false;
         realloc |= self.d_x.ensure(seq_len * h * f32_b)?;
@@ -508,12 +539,12 @@ impl GpuDecoderScratch {
         realloc |= self.d_mlp_gate.ensure(seq_len * inter * f32_b)?;
         realloc |= self.d_mlp_up.ensure(seq_len * inter * f32_b)?;
         realloc |= self.d_mlp_down.ensure(seq_len * h * f32_b)?;
-        realloc |= self.d_logits.ensure(cfg.vocab_size * f32_b)?;
+        realloc |= self.d_logits.ensure(logits_elems * f32_b)?;
         if realloc {
             self.generation += 1;
         }
         self.h_x.ensure(seq_len * h * f32_b)?;
-        self.h_logits.ensure(cfg.vocab_size * f32_b)?;
+        self.h_logits.ensure(logits_elems * f32_b)?;
         Ok(())
     }
 }
@@ -566,10 +597,22 @@ impl GpuLayerKv {
     }
 }
 
+/// Snapshot of overwritten GPU sliding-window ring-buffer slots for lossless rollback.
+pub struct GpuKvRollbackSnapshot {
+    #[cfg(feature = "cuda")]
+    start_pos: usize,
+    #[cfg(feature = "cuda")]
+    count: usize,
+    #[cfg(feature = "cuda")]
+    saved: Vec<(usize, Vec<f32>, Vec<f32>)>,
+}
+
 /// Per-session GPU KV cache & cached decode CUDA Graph handle (opaque on non-CUDA builds).
 pub struct GpuKvCache {
     #[cfg(feature = "cuda")]
     layers: Vec<GpuLayerKv>,
+    #[cfg(feature = "cuda")]
+    sliding_window: usize,
     #[cfg(feature = "cuda")]
     decode_graph: Option<CudaGraphExec>,
     #[cfg(feature = "cuda")]
@@ -597,6 +640,7 @@ impl GpuKvCache {
         }
         Ok(Self {
             layers,
+            sliding_window: cfg.sliding_window.max(1),
             decode_graph: None,
             captured_scratch_gen: 0,
         })
@@ -606,6 +650,104 @@ impl GpuKvCache {
     pub fn new(_cfg: &TextConfig, _n_gpu_layers: usize, _initial_full_cap: usize) -> Result<Self> {
         let _ = TextLayerType::FullAttention;
         Ok(Self {})
+    }
+
+    /// Snapshot GPU sliding-window slots that will be overwritten by writing `count` tokens at `start_pos`.
+    #[cfg(feature = "cuda")]
+    pub fn snapshot_sliding_slots(
+        &self,
+        start_pos: usize,
+        count: usize,
+    ) -> Result<GpuKvRollbackSnapshot> {
+        let mut saved = Vec::new();
+        if count == 0 || start_pos + count <= self.sliding_window {
+            return Ok(GpuKvRollbackSnapshot {
+                start_pos,
+                count,
+                saved,
+            });
+        }
+        let f32_b = std::mem::size_of::<f32>();
+        for (l, kv_l) in self.layers.iter().enumerate() {
+            if !kv_l.is_sliding {
+                continue;
+            }
+            let kv_dim = kv_l.kv_dim;
+            let row_bytes = kv_dim * f32_b;
+            let mut k_buf = vec![0.0f32; count * kv_dim];
+            let mut v_buf = vec![0.0f32; count * kv_dim];
+            for j in 0..count {
+                let s = (start_pos + j) % kv_l.capacity;
+                let off_bytes = s * row_bytes;
+                let dst = j * kv_dim;
+                unsafe {
+                    let k_src = (kv_l.k.as_ptr() as *const u8).add(off_bytes) as *const std::ffi::c_void;
+                    let v_src = (kv_l.v.as_ptr() as *const u8).add(off_bytes) as *const std::ffi::c_void;
+                    if ffi::muse_cuda_d2h(k_buf[dst..].as_mut_ptr() as *mut std::ffi::c_void, k_src, row_bytes) != 0
+                        || ffi::muse_cuda_d2h(v_buf[dst..].as_mut_ptr() as *mut std::ffi::c_void, v_src, row_bytes) != 0
+                    {
+                        return Err(Error::Cuda("D2H snapshot of GPU sliding KV failed".into()));
+                    }
+                }
+            }
+            saved.push((l, k_buf, v_buf));
+        }
+        Ok(GpuKvRollbackSnapshot {
+            start_pos,
+            count,
+            saved,
+        })
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn snapshot_sliding_slots(
+        &self,
+        _start_pos: usize,
+        _count: usize,
+    ) -> Result<GpuKvRollbackSnapshot> {
+        Ok(GpuKvRollbackSnapshot {})
+    }
+
+    /// Restore overwritten GPU sliding-window slots for rejected tokens in `[new_pos, start_pos + count)`.
+    #[cfg(feature = "cuda")]
+    pub fn rollback_to(
+        &mut self,
+        new_pos: usize,
+        snapshot: &GpuKvRollbackSnapshot,
+    ) -> Result<()> {
+        if new_pos < snapshot.start_pos + snapshot.count {
+            let keep = new_pos.saturating_sub(snapshot.start_pos);
+            let f32_b = std::mem::size_of::<f32>();
+            for (l, k_buf, v_buf) in &snapshot.saved {
+                let kv_l = &self.layers[*l];
+                let kv_dim = kv_l.kv_dim;
+                let row_bytes = kv_dim * f32_b;
+                for j in keep..snapshot.count {
+                    let s = (snapshot.start_pos + j) % kv_l.capacity;
+                    let off_bytes = s * row_bytes;
+                    let src = j * kv_dim;
+                    unsafe {
+                        let k_dst = (kv_l.k.as_ptr() as *mut u8).add(off_bytes) as *mut std::ffi::c_void;
+                        let v_dst = (kv_l.v.as_ptr() as *mut u8).add(off_bytes) as *mut std::ffi::c_void;
+                        if ffi::muse_cuda_h2d(k_dst, k_buf[src..].as_ptr() as *const std::ffi::c_void, row_bytes) != 0
+                            || ffi::muse_cuda_h2d(v_dst, v_buf[src..].as_ptr() as *const std::ffi::c_void, row_bytes) != 0
+                        {
+                            return Err(Error::Cuda("H2D restore of GPU sliding KV failed".into()));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn rollback_to(
+        &mut self,
+        _new_pos: usize,
+        _snapshot: &GpuKvRollbackSnapshot,
+    ) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -645,6 +787,183 @@ struct GpuDecoderPlan {
     total_layers: usize,
 }
 
+/// Borrowed host views of one DFlash-2 grouped dynamic convolution for GPU upload.
+pub struct DFlashConvUploadSpec<'a> {
+    pub base_kernel: &'a [f32],
+    pub kernel_proj: TensorView<'a>,
+}
+
+/// Borrowed host views of one DFlash-2 draft layer for GPU pre-upload.
+pub struct DFlashLayerUploadSpec<'a> {
+    pub input_ln: &'a [f32],
+    pub post_attn_ln: &'a [f32],
+    pub q_norm: Option<&'a [f32]>,
+    pub k_norm: Option<&'a [f32]>,
+    pub wq: TensorView<'a>,
+    pub wk: TensorView<'a>,
+    pub wv: TensorView<'a>,
+    pub wo: TensorView<'a>,
+    pub w_mg: TensorView<'a>,
+    pub w_mu: TensorView<'a>,
+    pub w_md: TensorView<'a>,
+    pub attn_conv: Option<DFlashConvUploadSpec<'a>>,
+    pub mlp_conv: Option<DFlashConvUploadSpec<'a>>,
+}
+
+/// Per-session GPU KV cache for a DFlash / DFlash-2 drafter (opaque on non-CUDA builds).
+pub struct GpuDFlashKvCache {
+    #[cfg(feature = "cuda")]
+    layers: Vec<GpuLayerKv>,
+    #[cfg(feature = "cuda")]
+    ctx_len: usize,
+}
+
+impl GpuDFlashKvCache {
+    #[cfg(feature = "cuda")]
+    pub fn new(cfg: &DFlashConfig, initial_full_cap: usize) -> Result<Self> {
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let full_cap = initial_full_cap
+            .max(64)
+            .min(cfg.max_position_embeddings.max(64));
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for &lt in &cfg.layer_types {
+            match lt {
+                TextLayerType::SlidingAttention => {
+                    layers.push(GpuLayerKv::new(true, cfg.sliding_window.max(1), kv_dim)?);
+                }
+                TextLayerType::FullAttention => {
+                    layers.push(GpuLayerKv::new(false, full_cap, kv_dim)?);
+                }
+            }
+        }
+        Ok(Self { layers, ctx_len: 0 })
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn new(_cfg: &DFlashConfig, _initial_full_cap: usize) -> Result<Self> {
+        Ok(Self {})
+    }
+
+    pub fn reset(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.ctx_len = 0;
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct GpuDFlashConv {
+    base_kernel: CudaBuf,
+    kernel_proj: GpuWeight,
+}
+
+#[cfg(feature = "cuda")]
+struct GpuDFlashLayer {
+    input_ln: CudaBuf,
+    post_attn_ln: CudaBuf,
+    q_norm: Option<CudaBuf>,
+    k_norm: Option<CudaBuf>,
+    wq: GpuWeight,
+    wk: GpuWeight,
+    wv: GpuWeight,
+    wo: GpuWeight,
+    w_mg: GpuWeight,
+    w_mu: GpuWeight,
+    w_md: GpuWeight,
+    attn_conv: Option<GpuDFlashConv>,
+    mlp_conv: Option<GpuDFlashConv>,
+}
+
+#[cfg(feature = "cuda")]
+struct GpuDFlashScratch {
+    d_ctx_raw: CudaBuf,
+    d_ctx_proj: CudaBuf,
+    d_ctx_k: CudaBuf,
+    d_ctx_v: CudaBuf,
+    d_x: CudaBuf,
+    d_norm_x: CudaBuf,
+    d_q: CudaBuf,
+    d_k: CudaBuf,
+    d_v: CudaBuf,
+    d_attn_out: CudaBuf,
+    d_proj_out: CudaBuf,
+    d_conv_delta: CudaBuf,
+    d_conv_out: CudaBuf,
+    d_mlp_gate: CudaBuf,
+    d_mlp_up: CudaBuf,
+    d_mlp_down: CudaBuf,
+    d_logits: CudaBuf,
+}
+
+#[cfg(feature = "cuda")]
+impl GpuDFlashScratch {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            d_ctx_raw: CudaBuf::alloc(4)?,
+            d_ctx_proj: CudaBuf::alloc(4)?,
+            d_ctx_k: CudaBuf::alloc(4)?,
+            d_ctx_v: CudaBuf::alloc(4)?,
+            d_x: CudaBuf::alloc(4)?,
+            d_norm_x: CudaBuf::alloc(4)?,
+            d_q: CudaBuf::alloc(4)?,
+            d_k: CudaBuf::alloc(4)?,
+            d_v: CudaBuf::alloc(4)?,
+            d_attn_out: CudaBuf::alloc(4)?,
+            d_proj_out: CudaBuf::alloc(4)?,
+            d_conv_delta: CudaBuf::alloc(4)?,
+            d_conv_out: CudaBuf::alloc(4)?,
+            d_mlp_gate: CudaBuf::alloc(4)?,
+            d_mlp_up: CudaBuf::alloc(4)?,
+            d_mlp_down: CudaBuf::alloc(4)?,
+            d_logits: CudaBuf::alloc(4)?,
+        })
+    }
+
+    fn ensure(&mut self, cfg: &DFlashConfig, block_size: usize, n_new_ctx: usize) -> Result<()> {
+        let f32_b = std::mem::size_of::<f32>();
+        let h = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let inter = cfg.intermediate_size;
+        let fc_in = cfg.target_layer_ids.len() * h;
+        let n_groups = (h / cfg.conv_group_size.max(1)).max(1);
+        let conv_delta_dim = n_groups * cfg.conv_kernel_size.max(1);
+
+        if n_new_ctx > 0 {
+            self.d_ctx_raw.ensure(n_new_ctx * fc_in * f32_b)?;
+            self.d_ctx_proj.ensure(n_new_ctx * h * f32_b)?;
+            self.d_ctx_k.ensure(n_new_ctx * kv_dim * f32_b)?;
+            self.d_ctx_v.ensure(n_new_ctx * kv_dim * f32_b)?;
+        }
+        self.d_x.ensure(block_size * h * f32_b)?;
+        self.d_norm_x.ensure(block_size * h * f32_b)?;
+        self.d_q.ensure(block_size * q_dim * f32_b)?;
+        self.d_k.ensure(block_size * kv_dim * f32_b)?;
+        self.d_v.ensure(block_size * kv_dim * f32_b)?;
+        self.d_attn_out.ensure(block_size * q_dim * f32_b)?;
+        self.d_proj_out.ensure(block_size * h * f32_b)?;
+        self.d_conv_delta.ensure(block_size * conv_delta_dim * f32_b)?;
+        self.d_conv_out.ensure(block_size * h * f32_b)?;
+        self.d_mlp_gate.ensure(block_size * inter * f32_b)?;
+        self.d_mlp_up.ensure(block_size * inter * f32_b)?;
+        self.d_mlp_down.ensure(block_size * h * f32_b)?;
+        let n_pred = block_size.saturating_sub(1).max(1);
+        self.d_logits.ensure(n_pred * cfg.vocab_size * f32_b)?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct GpuDFlashPlan {
+    fc: GpuWeight,
+    hidden_norm: CudaBuf,
+    layers: Vec<GpuDFlashLayer>,
+    final_norm: CudaBuf,
+    lm_head: GpuWeight,
+    scratch: GpuDFlashScratch,
+}
+
 #[cfg(feature = "cuda")]
 struct CudaState {
     weights: HashMap<(usize, usize), CudaBuf>,
@@ -656,6 +975,7 @@ struct CudaState {
     d_vv: CudaBuf,
     d_vout: CudaBuf,
     decoder: Option<GpuDecoderPlan>,
+    dflash: Option<GpuDFlashPlan>,
 }
 
 /// CUDA GPU compute context with VRAM-resident decoder execution, `__dp4a` GEMV, and CUDA Graphs.
@@ -682,6 +1002,7 @@ impl CudaBackend {
             d_vv: CudaBuf::alloc(1)?,
             d_vout: CudaBuf::alloc(1)?,
             decoder: None,
+            dflash: None,
         };
         Ok(Self {
             device_id,
@@ -842,6 +1163,25 @@ impl CudaBackend {
         start_pos: usize,
         out_logits: &mut [f32],
     ) -> Result<GpuForwardOutcome> {
+        self.forward_decoder_ext(
+            cfg, gpu_kv, host_x, seq_len, start_pos, out_logits, false, None,
+        )
+    }
+
+    /// Extended GPU-resident decoder pass supporting all-position logits and intermediate hidden-state tapping.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_decoder_ext(
+        &self,
+        cfg: &TextConfig,
+        gpu_kv: &mut GpuKvCache,
+        host_x: &mut [f32],
+        seq_len: usize,
+        start_pos: usize,
+        out_logits: &mut [f32],
+        all_logits: bool,
+        mut tap: Option<(&[usize], &mut [f32])>,
+    ) -> Result<GpuForwardOutcome> {
         let mut st = self.state.lock().expect("CUDA state mutex poisoned");
         let plan = match st.decoder.as_mut() {
             Some(p) if !p.layers.is_empty() => p,
@@ -852,9 +1192,10 @@ impl CudaBackend {
         let h = cfg.hidden_size;
         let full_gpu_lm =
             n_gpu == cfg.num_hidden_layers && plan.final_norm.is_some() && plan.lm_head.is_some();
+        let logits_rows = if all_logits { seq_len } else { 1 };
 
         // Ensure scratch & KV buffers BEFORE any graph capture or kernel launch.
-        plan.scratch.ensure(cfg, seq_len)?;
+        plan.scratch.ensure(cfg, seq_len, logits_rows)?;
         let mut kv_reallocated = false;
         for kv_l in gpu_kv.layers.iter_mut().take(n_gpu) {
             kv_reallocated |= kv_l.ensure_pos(start_pos + seq_len, start_pos)?;
@@ -863,7 +1204,7 @@ impl CudaBackend {
             gpu_kv.decode_graph = None;
         }
 
-        if seq_len == 1 {
+        if seq_len == 1 && tap.is_none() {
             // Capture decode CUDA Graph once on an idle stream (re-captures only if KV/scratch grew).
             if gpu_kv.decode_graph.is_none() {
                 let _ = unsafe { ffi::muse_cuda_sync() };
@@ -1185,11 +1526,65 @@ impl CudaBackend {
                     norm_mode,
                 );
             }
+
+            // Capture tapped hidden states from GPU if requested for this layer.
+            if let Some((layer_ids, ref mut tap_out)) = tap {
+                if layer_ids.contains(&l) {
+                    let mut tmp = vec![0.0f32; seq_len * h];
+                    plan.scratch.d_x.copy_f32_to_host(&mut tmp)?;
+                    let n_taps = layer_ids.len();
+                    let stride = n_taps * h;
+                    for (slot, &tid) in layer_ids.iter().enumerate() {
+                        if tid == l {
+                            for tok in 0..seq_len {
+                                let dst = tok * stride + slot * h;
+                                let src = tok * h;
+                                tap_out[dst..dst + h].copy_from_slice(&tmp[src..src + h]);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if full_gpu_lm {
             let final_norm = plan.final_norm.as_ref().unwrap();
             let lm_head = plan.lm_head.as_ref().unwrap();
+            if all_logits {
+                let total_logits = seq_len * cfg.vocab_size;
+                unsafe {
+                    ffi::muse_cuda_rmsnorm(
+                        plan.scratch.d_norm_x.as_f32_ptr(),
+                        plan.scratch.d_x.as_f32_ptr(),
+                        final_norm.as_f32_ptr(),
+                        seq_len as i32,
+                        h as i32,
+                        cfg.rms_norm_eps,
+                        1,
+                        1.0,
+                    );
+                    ffi::muse_cuda_gemm(
+                        plan.scratch.d_logits.as_f32_ptr(),
+                        plan.scratch.d_norm_x.as_f32_ptr(),
+                        lm_head.buf.as_ptr(),
+                        lm_head.dtype as u32,
+                        std::ptr::null(),
+                        seq_len as i32,
+                        cfg.vocab_size as i32,
+                        h as i32,
+                    );
+                    ffi::muse_cuda_logit_softcap(
+                        plan.scratch.d_logits.as_f32_ptr(),
+                        total_logits as i32,
+                        cfg.output_multiplier,
+                        cfg.final_logit_softcapping,
+                    );
+                }
+                plan.scratch
+                    .d_logits
+                    .copy_f32_to_host(&mut out_logits[..total_logits])?;
+                return Ok(GpuForwardOutcome::Complete);
+            }
             unsafe {
                 let last_x = plan.scratch.d_x.as_f32_ptr().add((seq_len - 1) * h);
                 if is_q8_1_quantized(lm_head.dtype, h) {
@@ -1263,6 +1658,581 @@ impl CudaBackend {
         _out_logits: &mut [f32],
     ) -> Result<GpuForwardOutcome> {
         Ok(GpuForwardOutcome::ContinueOnCpuFromLayer(0))
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_decoder_ext(
+        &self,
+        _cfg: &TextConfig,
+        _gpu_kv: &mut GpuKvCache,
+        _host_x: &mut [f32],
+        _seq_len: usize,
+        _start_pos: usize,
+        _out_logits: &mut [f32],
+        _all_logits: bool,
+        _tap: Option<(&[usize], &mut [f32])>,
+    ) -> Result<GpuForwardOutcome> {
+        Ok(GpuForwardOutcome::ContinueOnCpuFromLayer(0))
+    }
+
+    /// Pre-upload a DFlash / DFlash-2 draft model into VRAM if free memory suffices.
+    /// Returns `true` if the drafter was offloaded to GPU.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_dflash(
+        &self,
+        fc: TensorView<'_>,
+        hidden_norm: &[f32],
+        layers: &[DFlashLayerUploadSpec<'_>],
+        final_norm: &[f32],
+        lm_head: TensorView<'_>,
+    ) -> Result<bool> {
+        let mut st = self.state.lock().expect("CUDA state mutex poisoned");
+        let (free_bytes, _total_bytes) = Self::mem_info().unwrap_or((0, 0));
+        let reserve = 256 * 1024 * 1024usize;
+        let needed: usize = fc.data.len()
+            + std::mem::size_of_val(hidden_norm)
+            + std::mem::size_of_val(final_norm)
+            + lm_head.data.len()
+            + layers
+                .iter()
+                .map(|l| {
+                    l.wq.data.len()
+                        + l.wk.data.len()
+                        + l.wv.data.len()
+                        + l.wo.data.len()
+                        + l.w_mg.data.len()
+                        + l.w_mu.data.len()
+                        + l.w_md.data.len()
+                        + l.attn_conv
+                            .as_ref()
+                            .map_or(0, |c| c.kernel_proj.data.len() + std::mem::size_of_val(c.base_kernel))
+                        + l.mlp_conv
+                            .as_ref()
+                            .map_or(0, |c| c.kernel_proj.data.len() + std::mem::size_of_val(c.base_kernel))
+                })
+                .sum::<usize>();
+        if free_bytes < needed.saturating_add(reserve) {
+            return Ok(false);
+        }
+
+        let upload_conv = |opt: &Option<DFlashConvUploadSpec<'_>>| -> Result<Option<GpuDFlashConv>> {
+            match opt {
+                Some(c) => Ok(Some(GpuDFlashConv {
+                    base_kernel: CudaBuf::from_f32(c.base_kernel)?,
+                    kernel_proj: GpuWeight::upload(c.kernel_proj)?,
+                })),
+                None => Ok(None),
+            }
+        };
+
+        let mut gpu_layers = Vec::with_capacity(layers.len());
+        for spec in layers {
+            let q_norm = match spec.q_norm {
+                Some(v) => Some(CudaBuf::from_f32(v)?),
+                None => None,
+            };
+            let k_norm = match spec.k_norm {
+                Some(v) => Some(CudaBuf::from_f32(v)?),
+                None => None,
+            };
+            gpu_layers.push(GpuDFlashLayer {
+                input_ln: CudaBuf::from_f32(spec.input_ln)?,
+                post_attn_ln: CudaBuf::from_f32(spec.post_attn_ln)?,
+                q_norm,
+                k_norm,
+                wq: GpuWeight::upload(spec.wq)?,
+                wk: GpuWeight::upload(spec.wk)?,
+                wv: GpuWeight::upload(spec.wv)?,
+                wo: GpuWeight::upload(spec.wo)?,
+                w_mg: GpuWeight::upload(spec.w_mg)?,
+                w_mu: GpuWeight::upload(spec.w_mu)?,
+                w_md: GpuWeight::upload(spec.w_md)?,
+                attn_conv: upload_conv(&spec.attn_conv)?,
+                mlp_conv: upload_conv(&spec.mlp_conv)?,
+            });
+        }
+
+        st.dflash = Some(GpuDFlashPlan {
+            fc: GpuWeight::upload(fc)?,
+            hidden_norm: CudaBuf::from_f32(hidden_norm)?,
+            layers: gpu_layers,
+            final_norm: CudaBuf::from_f32(final_norm)?,
+            lm_head: GpuWeight::upload(lm_head)?,
+            scratch: GpuDFlashScratch::new()?,
+        });
+        Ok(true)
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_dflash(
+        &self,
+        _fc: TensorView<'_>,
+        _hidden_norm: &[f32],
+        _layers: &[DFlashLayerUploadSpec<'_>],
+        _final_norm: &[f32],
+        _lm_head: TensorView<'_>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Returns `true` if a DFlash drafter is loaded in VRAM on this CUDA backend.
+    pub fn has_dflash(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.state
+                .lock()
+                .expect("CUDA state mutex poisoned")
+                .dflash
+                .is_some()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    /// Run a complete DFlash / DFlash-2 draft block pass on GPU.
+    /// Returns `Ok(true)` if executed on GPU, or `Ok(false)` if drafter is not offloaded.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_dflash(
+        &self,
+        cfg: &DFlashConfig,
+        gpu_kv: &mut GpuDFlashKvCache,
+        new_ctx_features: &[f32],
+        n_new_ctx: usize,
+        ctx_start_pos: usize,
+        block_embeds: &[f32],
+        block_size: usize,
+        anchor_pos: usize,
+        output_multiplier: f32,
+        softcap: f32,
+        out_hidden: &mut [f32],
+        out_logits: &mut [f32],
+    ) -> Result<bool> {
+        let mut st = self.state.lock().expect("CUDA state mutex poisoned");
+        let plan = match st.dflash.as_mut() {
+            Some(p) => p,
+            None => return Ok(false),
+        };
+
+        let h = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let inter = cfg.intermediate_size;
+        let fc_in = cfg.target_layer_ids.len() * h;
+        let attn_scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
+        let interleaved = if cfg.rope_interleaved { 1 } else { 0 };
+        let is_causal = if cfg.is_causal { 1 } else { 0 };
+        let n_groups = (h / cfg.conv_group_size.max(1)).max(1);
+        let conv_delta_dim = n_groups * cfg.conv_kernel_size.max(1);
+
+        plan.scratch.ensure(cfg, block_size, n_new_ctx)?;
+        if n_new_ctx > 0 {
+            let new_ctx_end = ctx_start_pos + n_new_ctx;
+            for kv_l in &mut gpu_kv.layers {
+                kv_l.ensure_pos(new_ctx_end, ctx_start_pos)?;
+            }
+            plan.scratch
+                .d_ctx_raw
+                .copy_f32_from_host(&new_ctx_features[..n_new_ctx * fc_in])?;
+            unsafe {
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_ctx_proj.as_f32_ptr(),
+                    plan.scratch.d_ctx_raw.as_f32_ptr(),
+                    plan.fc.buf.as_ptr(),
+                    plan.fc.dtype as u32,
+                    std::ptr::null(),
+                    n_new_ctx as i32,
+                    h as i32,
+                    fc_in as i32,
+                );
+                ffi::muse_cuda_rmsnorm(
+                    plan.scratch.d_ctx_proj.as_f32_ptr(),
+                    plan.scratch.d_ctx_proj.as_f32_ptr(),
+                    plan.hidden_norm.as_f32_ptr(),
+                    n_new_ctx as i32,
+                    h as i32,
+                    cfg.rms_norm_eps,
+                    1,
+                    1.0,
+                );
+            }
+        }
+
+        let ctx_len = if n_new_ctx > 0 {
+            ctx_start_pos + n_new_ctx
+        } else {
+            gpu_kv.ctx_len
+        };
+
+        plan.scratch
+            .d_x
+            .copy_f32_from_host(&block_embeds[..block_size * h])?;
+
+        for (l, gl) in plan.layers.iter().enumerate() {
+            let kv_l = &gpu_kv.layers[l];
+            let is_sliding = if kv_l.is_sliding { 1 } else { 0 };
+            unsafe {
+                // Inject new target context KV into layer's draft KV cache
+                if n_new_ctx > 0 {
+                    ffi::muse_cuda_gemm(
+                        plan.scratch.d_ctx_k.as_f32_ptr(),
+                        plan.scratch.d_ctx_proj.as_f32_ptr(),
+                        gl.wk.buf.as_ptr(),
+                        gl.wk.dtype as u32,
+                        std::ptr::null(),
+                        n_new_ctx as i32,
+                        kv_dim as i32,
+                        h as i32,
+                    );
+                    ffi::muse_cuda_gemm(
+                        plan.scratch.d_ctx_v.as_f32_ptr(),
+                        plan.scratch.d_ctx_proj.as_f32_ptr(),
+                        gl.wv.buf.as_ptr(),
+                        gl.wv.dtype as u32,
+                        std::ptr::null(),
+                        n_new_ctx as i32,
+                        kv_dim as i32,
+                        h as i32,
+                    );
+                    if let Some(ref wkn) = gl.k_norm {
+                        ffi::muse_cuda_rmsnorm(
+                            plan.scratch.d_ctx_k.as_f32_ptr(),
+                            plan.scratch.d_ctx_k.as_f32_ptr(),
+                            wkn.as_f32_ptr(),
+                            (n_new_ctx * cfg.num_key_value_heads) as i32,
+                            cfg.head_dim as i32,
+                            cfg.rms_norm_eps,
+                            1,
+                            1.0,
+                        );
+                    }
+                    if cfg.rope_theta > 0.0 {
+                        ffi::muse_cuda_rope(
+                            plan.scratch.d_ctx_k.as_f32_ptr(),
+                            n_new_ctx as i32,
+                            cfg.num_key_value_heads as i32,
+                            cfg.head_dim as i32,
+                            ctx_start_pos as i32,
+                            cfg.rope_theta,
+                            interleaved,
+                        );
+                    }
+                    ffi::muse_cuda_kv_store(
+                        kv_l.k.as_f32_ptr(),
+                        kv_l.v.as_f32_ptr(),
+                        plan.scratch.d_ctx_k.as_f32_ptr(),
+                        plan.scratch.d_ctx_v.as_f32_ptr(),
+                        n_new_ctx as i32,
+                        kv_dim as i32,
+                        ctx_start_pos as i32,
+                        kv_l.capacity as i32,
+                        is_sliding,
+                    );
+                }
+
+                // 1. Pre-attention RMSNorm (standard Qwen3 RMSNorm, mode=1)
+                ffi::muse_cuda_rmsnorm(
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    plan.scratch.d_x.as_f32_ptr(),
+                    gl.input_ln.as_f32_ptr(),
+                    block_size as i32,
+                    h as i32,
+                    cfg.rms_norm_eps,
+                    1,
+                    1.0,
+                );
+                // 2. Q, K, V projections for current block
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_q.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    gl.wq.buf.as_ptr(),
+                    gl.wq.dtype as u32,
+                    std::ptr::null(),
+                    block_size as i32,
+                    q_dim as i32,
+                    h as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_k.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    gl.wk.buf.as_ptr(),
+                    gl.wk.dtype as u32,
+                    std::ptr::null(),
+                    block_size as i32,
+                    kv_dim as i32,
+                    h as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_v.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    gl.wv.buf.as_ptr(),
+                    gl.wv.dtype as u32,
+                    std::ptr::null(),
+                    block_size as i32,
+                    kv_dim as i32,
+                    h as i32,
+                );
+                // 3. Optional QK-norm
+                if let Some(ref wqn) = gl.q_norm {
+                    ffi::muse_cuda_rmsnorm(
+                        plan.scratch.d_q.as_f32_ptr(),
+                        plan.scratch.d_q.as_f32_ptr(),
+                        wqn.as_f32_ptr(),
+                        (block_size * cfg.num_attention_heads) as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_norm_eps,
+                        1,
+                        1.0,
+                    );
+                }
+                if let Some(ref wkn) = gl.k_norm {
+                    ffi::muse_cuda_rmsnorm(
+                        plan.scratch.d_k.as_f32_ptr(),
+                        plan.scratch.d_k.as_f32_ptr(),
+                        wkn.as_f32_ptr(),
+                        (block_size * cfg.num_key_value_heads) as i32,
+                        cfg.head_dim as i32,
+                        cfg.rms_norm_eps,
+                        1,
+                        1.0,
+                    );
+                }
+                // 4. RoPE at [anchor_pos .. anchor_pos + block_size)
+                if cfg.rope_theta > 0.0 {
+                    ffi::muse_cuda_rope(
+                        plan.scratch.d_q.as_f32_ptr(),
+                        block_size as i32,
+                        cfg.num_attention_heads as i32,
+                        cfg.head_dim as i32,
+                        anchor_pos as i32,
+                        cfg.rope_theta,
+                        interleaved,
+                    );
+                    ffi::muse_cuda_rope(
+                        plan.scratch.d_k.as_f32_ptr(),
+                        block_size as i32,
+                        cfg.num_key_value_heads as i32,
+                        cfg.head_dim as i32,
+                        anchor_pos as i32,
+                        cfg.rope_theta,
+                        interleaved,
+                    );
+                }
+                // 5. Block-parallel GQA attention over cached context + current block
+                ffi::muse_cuda_gqa_dflash(
+                    plan.scratch.d_attn_out.as_f32_ptr(),
+                    plan.scratch.d_q.as_f32_ptr(),
+                    plan.scratch.d_k.as_f32_ptr(),
+                    plan.scratch.d_v.as_f32_ptr(),
+                    kv_l.k.as_f32_ptr(),
+                    kv_l.v.as_f32_ptr(),
+                    block_size as i32,
+                    ctx_len as i32,
+                    anchor_pos as i32,
+                    cfg.num_attention_heads as i32,
+                    cfg.num_key_value_heads as i32,
+                    cfg.head_dim as i32,
+                    kv_l.capacity as i32,
+                    cfg.sliding_window as i32,
+                    is_sliding,
+                    is_causal,
+                    attn_scale,
+                );
+                // 6. Output projection
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_proj_out.as_f32_ptr(),
+                    plan.scratch.d_attn_out.as_f32_ptr(),
+                    gl.wo.buf.as_ptr(),
+                    gl.wo.dtype as u32,
+                    std::ptr::null(),
+                    block_size as i32,
+                    h as i32,
+                    q_dim as i32,
+                );
+                // 7. Optional DFlash-2 grouped local conv + residual add
+                if let Some(ref conv) = gl.attn_conv {
+                    ffi::muse_cuda_gemm(
+                        plan.scratch.d_conv_delta.as_f32_ptr(),
+                        plan.scratch.d_proj_out.as_f32_ptr(),
+                        conv.kernel_proj.buf.as_ptr(),
+                        conv.kernel_proj.dtype as u32,
+                        std::ptr::null(),
+                        block_size as i32,
+                        conv_delta_dim as i32,
+                        h as i32,
+                    );
+                    ffi::muse_cuda_dflash_grouped_conv(
+                        plan.scratch.d_conv_out.as_f32_ptr(),
+                        plan.scratch.d_proj_out.as_f32_ptr(),
+                        conv.base_kernel.as_f32_ptr(),
+                        plan.scratch.d_conv_delta.as_f32_ptr(),
+                        block_size as i32,
+                        h as i32,
+                        cfg.conv_group_size as i32,
+                        cfg.conv_kernel_size as i32,
+                    );
+                    ffi::muse_cuda_vec_add(
+                        plan.scratch.d_x.as_f32_ptr(),
+                        plan.scratch.d_conv_out.as_f32_ptr(),
+                        (block_size * h) as i32,
+                    );
+                } else {
+                    ffi::muse_cuda_vec_add(
+                        plan.scratch.d_x.as_f32_ptr(),
+                        plan.scratch.d_proj_out.as_f32_ptr(),
+                        (block_size * h) as i32,
+                    );
+                }
+                // 8. Pre-MLP RMSNorm + SwiGLU MLP
+                ffi::muse_cuda_rmsnorm(
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    plan.scratch.d_x.as_f32_ptr(),
+                    gl.post_attn_ln.as_f32_ptr(),
+                    block_size as i32,
+                    h as i32,
+                    cfg.rms_norm_eps,
+                    1,
+                    1.0,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_mlp_gate.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    gl.w_mg.buf.as_ptr(),
+                    gl.w_mg.dtype as u32,
+                    std::ptr::null(),
+                    block_size as i32,
+                    inter as i32,
+                    h as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_mlp_up.as_f32_ptr(),
+                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    gl.w_mu.buf.as_ptr(),
+                    gl.w_mu.dtype as u32,
+                    std::ptr::null(),
+                    block_size as i32,
+                    inter as i32,
+                    h as i32,
+                );
+                ffi::muse_cuda_swiglu(
+                    plan.scratch.d_mlp_gate.as_f32_ptr(),
+                    plan.scratch.d_mlp_up.as_f32_ptr(),
+                    (block_size * inter) as i32,
+                );
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_mlp_down.as_f32_ptr(),
+                    plan.scratch.d_mlp_gate.as_f32_ptr(),
+                    gl.w_md.buf.as_ptr(),
+                    gl.w_md.dtype as u32,
+                    std::ptr::null(),
+                    block_size as i32,
+                    h as i32,
+                    inter as i32,
+                );
+                // 9. Optional DFlash-2 MLP grouped local conv + residual add
+                if let Some(ref conv) = gl.mlp_conv {
+                    ffi::muse_cuda_gemm(
+                        plan.scratch.d_conv_delta.as_f32_ptr(),
+                        plan.scratch.d_mlp_down.as_f32_ptr(),
+                        conv.kernel_proj.buf.as_ptr(),
+                        conv.kernel_proj.dtype as u32,
+                        std::ptr::null(),
+                        block_size as i32,
+                        conv_delta_dim as i32,
+                        h as i32,
+                    );
+                    ffi::muse_cuda_dflash_grouped_conv(
+                        plan.scratch.d_conv_out.as_f32_ptr(),
+                        plan.scratch.d_mlp_down.as_f32_ptr(),
+                        conv.base_kernel.as_f32_ptr(),
+                        plan.scratch.d_conv_delta.as_f32_ptr(),
+                        block_size as i32,
+                        h as i32,
+                        cfg.conv_group_size as i32,
+                        cfg.conv_kernel_size as i32,
+                    );
+                    ffi::muse_cuda_vec_add(
+                        plan.scratch.d_x.as_f32_ptr(),
+                        plan.scratch.d_conv_out.as_f32_ptr(),
+                        (block_size * h) as i32,
+                    );
+                } else {
+                    ffi::muse_cuda_vec_add(
+                        plan.scratch.d_x.as_f32_ptr(),
+                        plan.scratch.d_mlp_down.as_f32_ptr(),
+                        (block_size * h) as i32,
+                    );
+                }
+            }
+        }
+
+        gpu_kv.ctx_len = ctx_len;
+
+        // Final RMSNorm over all `block_size` positions -> copy to `out_hidden`
+        // LM head over positions `1..block_size` -> softcap -> copy to `out_logits`
+        let n_pred = block_size - 1;
+        let total_logits = n_pred * cfg.vocab_size;
+        unsafe {
+            ffi::muse_cuda_rmsnorm(
+                plan.scratch.d_norm_x.as_f32_ptr(),
+                plan.scratch.d_x.as_f32_ptr(),
+                plan.final_norm.as_f32_ptr(),
+                block_size as i32,
+                h as i32,
+                cfg.rms_norm_eps,
+                1,
+                1.0,
+            );
+            let pred_hidden = plan.scratch.d_norm_x.as_f32_ptr().add(h);
+            ffi::muse_cuda_gemm(
+                plan.scratch.d_logits.as_f32_ptr(),
+                pred_hidden,
+                plan.lm_head.buf.as_ptr(),
+                plan.lm_head.dtype as u32,
+                std::ptr::null(),
+                n_pred as i32,
+                cfg.vocab_size as i32,
+                h as i32,
+            );
+            ffi::muse_cuda_logit_softcap(
+                plan.scratch.d_logits.as_f32_ptr(),
+                total_logits as i32,
+                output_multiplier,
+                softcap,
+            );
+        }
+        plan.scratch
+            .d_norm_x
+            .copy_f32_to_host(&mut out_hidden[..block_size * h])?;
+        plan.scratch
+            .d_logits
+            .copy_f32_to_host(&mut out_logits[..total_logits])?;
+        Ok(true)
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_dflash(
+        &self,
+        _cfg: &DFlashConfig,
+        _gpu_kv: &mut GpuDFlashKvCache,
+        _new_ctx_features: &[f32],
+        _n_new_ctx: usize,
+        _ctx_start_pos: usize,
+        _block_embeds: &[f32],
+        _block_size: usize,
+        _anchor_pos: usize,
+        _output_multiplier: f32,
+        _softcap: f32,
+        _out_hidden: &mut [f32],
+        _out_logits: &mut [f32],
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// Execute standalone `out[m, n] = x[m, k] * W[n, k]^T + bias[n]` on CUDA (e.g., vision tower).
