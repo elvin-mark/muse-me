@@ -593,6 +593,38 @@ impl MuseGlimmerModel {
                 )?;
             }
 
+            if session.spec_stats.draft_steps < 3 && std::env::var_os("MUSE_DFLASH_DEBUG").is_some() {
+                let show = n_draft.min(6);
+                let ds = session.dflash.as_ref().unwrap();
+                let unary_top: Vec<u32> = (0..show)
+                    .map(|k| {
+                        let r = &ds.scratch.draft_logits[k * vocab..(k + 1) * vocab];
+                        r.iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.total_cmp(b.1))
+                            .map_or(0, |(idx, _)| idx as u32)
+                    })
+                    .collect();
+                let target_top: Vec<u32> = (0..show)
+                    .map(|k| {
+                        let r = &session.verify_logits[k * vocab..(k + 1) * vocab];
+                        r.iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.total_cmp(b.1))
+                            .map_or(0, |(idx, _)| idx as u32)
+                    })
+                    .collect();
+                eprintln!(
+                    "[dflash-debug step={}] pos={} anchor={} unary={:?} selected={:?} target={:?}",
+                    session.spec_stats.draft_steps,
+                    anchor_pos,
+                    anchor_tok,
+                    unary_top,
+                    &draft_tokens[..show],
+                    target_top
+                );
+            }
+
             // Lossless verification
             let mut n_accepted = 0usize;
             let mut next_anchor: Option<u32> = None;

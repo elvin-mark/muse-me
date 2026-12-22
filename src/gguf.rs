@@ -751,13 +751,30 @@ pub fn dflash_config_from_gguf(meta: &HashMap<String, GgufValue>) -> Result<DFla
     let block_size = get_u("block_size").unwrap_or(16).max(2);
     let mask_token_id = get_u("mask_token_id").unwrap_or(201_818) as u32;
     let num_target_layers = get_u("num_target_layers").unwrap_or(52);
-    let target_layer_ids: Vec<usize> = meta
+    let target_layer_ids: Vec<usize> = if let Some(arr) = meta
         .get("dflash.target_layer_ids")
         .or_else(|| meta.get(&format!("{arch}.target_layer_ids")))
         .and_then(GgufValue::as_array)
-        .map(|arr| arr.iter().filter_map(GgufValue::as_usize).collect())
-        .filter(|v: &Vec<usize>| !v.is_empty())
-        .unwrap_or_else(|| vec![1, 13, 25, 37, 49]);
+    {
+        arr.iter().filter_map(GgufValue::as_usize).collect()
+    } else if let Some(arr) = meta
+        .get("dflash.target_layers")
+        .or_else(|| meta.get(&format!("{arch}.target_layers")))
+        .and_then(GgufValue::as_array)
+    {
+        // llama.cpp `dflash.target_layers` stores 1-based HF `hidden_states` indices (e.g. [2, 14, 26, 38, 50] -> [1, 13, 25, 37, 49]).
+        arr.iter()
+            .filter_map(GgufValue::as_usize)
+            .map(|id| id.saturating_sub(1))
+            .collect()
+    } else {
+        vec![1, 13, 25, 37, 49]
+    };
+    let target_layer_ids = if target_layer_ids.is_empty() {
+        vec![1, 13, 25, 37, 49]
+    } else {
+        target_layer_ids
+    };
 
     let conv_kernel_size = get_u("conv_kernel_size").unwrap_or(2);
     let conv_group_size = get_u("conv_group_size").unwrap_or(16);
