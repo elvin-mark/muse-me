@@ -58,6 +58,8 @@ fn print_usage() {
            --repeat-penalty <F>   Repetition penalty (default: 1.0)\n\
            --seed <N>             RNG seed (default: 42)\n\
            --image <PATH>         Optional PPM/BMP image for multimodal inference\n\
+           --system <TEXT>        Optional system prompt (aliases: -s, --system-prompt)\n\
+           --system-file <PATH>   Read system prompt from file (alias: --system-prompt-file)\n\
            --raw                  Do not wrap prompt in chat template"
     );
 }
@@ -86,12 +88,36 @@ fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
         .ok_or_else(|| Error::InvalidArg(format!("missing value for {flag}")))
 }
 
+fn resolve_system_prompt(
+    system: Option<String>,
+    system_file: Option<PathBuf>,
+) -> Result<Option<String>> {
+    if let Some(path) = system_file {
+        let content = std::fs::read_to_string(&path).map_err(|e| {
+            Error::InvalidArg(format!(
+                "failed to read --system-file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let trimmed = content.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_string()))
+        }
+    } else {
+        Ok(system.filter(|s| !s.is_empty()))
+    }
+}
+
 fn cmd_run(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mmproj_path: Option<PathBuf> = None;
     let mut draft_model_path: Option<PathBuf> = None;
     let mut draft_tokens: Option<usize> = None;
     let mut prompt = String::new();
+    let mut system_prompt: Option<String> = None;
+    let mut system_file: Option<PathBuf> = None;
     let mut image_path: Option<PathBuf> = None;
     let mut device = Device::Cpu;
     let mut threads = 0usize;
@@ -115,6 +141,12 @@ fn cmd_run(args: &[String]) -> Result<()> {
                 );
             }
             "--prompt" | "-p" => prompt = next_arg(args, &mut i, "--prompt")?.to_string(),
+            "--system" | "-s" | "--sys" | "--system-prompt" => {
+                system_prompt = Some(next_arg(args, &mut i, "--system")?.to_string());
+            }
+            "--system-file" | "--sysf" | "--system-prompt-file" => {
+                system_file = Some(PathBuf::from(next_arg(args, &mut i, "--system-file")?));
+            }
             "--image" | "-i" => {
                 image_path = Some(PathBuf::from(next_arg(args, &mut i, "--image")?))
             }
@@ -161,6 +193,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
+    let system_prompt = resolve_system_prompt(system_prompt, system_file)?;
     let t0 = Instant::now();
     let model = MuseGlimmerModel::load_with_options(
         &model_dir,
@@ -220,13 +253,15 @@ fn cmd_run(args: &[String]) -> Result<()> {
         let eff_prompt = if raw {
             prompt.clone()
         } else {
-            format_chat_template(
-                &[(
-                    "user".into(),
-                    format!("<|image_start|><|patch|><|image_end|>{prompt}"),
-                )],
-                true,
-            )
+            let mut msgs = Vec::with_capacity(2);
+            if let Some(ref sys) = system_prompt {
+                msgs.push(("system".into(), sys.clone()));
+            }
+            msgs.push((
+                "user".into(),
+                format!("<|image_start|><|patch|><|image_end|>{prompt}"),
+            ));
+            format_chat_template(&msgs, true)
         };
         let (pre_s, suf_s) = eff_prompt
             .split_once("<|patch|>")
@@ -258,7 +293,12 @@ fn cmd_run(args: &[String]) -> Result<()> {
         let eff_prompt = if raw {
             prompt.clone()
         } else {
-            format_chat_template(&[("user".into(), prompt)], true)
+            let mut msgs = Vec::with_capacity(2);
+            if let Some(ref sys) = system_prompt {
+                msgs.push(("system".into(), sys.clone()));
+            }
+            msgs.push(("user".into(), prompt));
+            format_chat_template(&msgs, true)
         };
         let prompt_ids = tok.encode(&eff_prompt);
         prompt_token_count = prompt_ids.len();
@@ -321,6 +361,8 @@ fn cmd_repl(args: &[String]) -> Result<()> {
     let mut mmproj_path: Option<PathBuf> = None;
     let mut draft_model_path: Option<PathBuf> = None;
     let mut draft_tokens: Option<usize> = None;
+    let mut system_prompt: Option<String> = None;
+    let mut system_file: Option<PathBuf> = None;
     let mut device = Device::Cpu;
     let mut threads = 0usize;
     let mut max_tokens = 256usize;
@@ -344,6 +386,12 @@ fn cmd_repl(args: &[String]) -> Result<()> {
                         .map_err(|_| Error::InvalidArg("invalid --draft-tokens".into()))?,
                 );
             }
+            "--system" | "-s" | "--sys" | "--system-prompt" => {
+                system_prompt = Some(next_arg(args, &mut i, "--system")?.to_string());
+            }
+            "--system-file" | "--sysf" | "--system-prompt-file" => {
+                system_file = Some(PathBuf::from(next_arg(args, &mut i, "--system-file")?));
+            }
             "--device" => device = parse_device(next_arg(args, &mut i, "--device")?)?,
             "--threads" => {
                 threads = next_arg(args, &mut i, "--threads")?
@@ -366,6 +414,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
+    let mut system_prompt = resolve_system_prompt(system_prompt, system_file)?;
     let model = MuseGlimmerModel::load_with_options(
         &model_dir,
         mmproj_path.as_deref(),
@@ -411,7 +460,28 @@ fn cmd_repl(args: &[String]) -> Result<()> {
             break;
         }
         if line == "/help" {
-            println!("Commands:\n  /reset        Clear conversation KV cache\n  /image <PATH> Attach a PPM/BMP image to the next prompt\n  /quit         Exit REPL");
+            println!("Commands:\n  /reset            Clear conversation KV cache\n  /system [TEXT]    Show, set, or clear (/system clear) the system prompt\n  /image <PATH>     Attach a PPM/BMP image to the next prompt\n  /quit             Exit REPL");
+            continue;
+        }
+        if line == "/system" {
+            match system_prompt.as_deref() {
+                Some(s) => println!("[system prompt: {s}]"),
+                None => println!("[system prompt: none]"),
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("/system ") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() || trimmed == "clear" {
+                system_prompt = None;
+                println!("[system prompt cleared; KV cache reset]");
+            } else {
+                system_prompt = Some(trimmed.to_string());
+                println!("[system prompt updated; KV cache reset]");
+            }
+            session.reset();
+            pending_image = None;
+            first_turn = true;
             continue;
         }
         if line == "/reset" {
@@ -434,18 +504,21 @@ fn cmd_repl(args: &[String]) -> Result<()> {
 
         let turn_prefix = if first_turn {
             first_turn = false;
-            "<|begin_of_text|>"
+            if let Some(ref sys) = system_prompt {
+                format!("<|begin_of_text|><|start|>system<|message|>{sys}<|eot|>")
+            } else {
+                "<|begin_of_text|>".to_string()
+            }
         } else {
-            "<|eot|>"
+            "<|eot|>".to_string()
         };
 
         if let Some(img) = pending_image.take() {
             let (mm_embeds, mm_tokens) =
                 model.encode_image_rgb(&img.data, img.width, img.height)?;
-            let pre_s =
-                format!("{turn_prefix}<|header_start|>user<|header_end|>\n\n<|image_start|>");
+            let pre_s = format!("{turn_prefix}<|start|>user<|message|><|image_start|>");
             let suf_s =
-                format!("<|image_end|>{line}<|eot|><|header_start|>assistant<|header_end|>\n\n");
+                format!("<|image_end|>{line}<|eot|><|start|>assistant to=user<|message|>");
             let pre_ids = tok.encode(&pre_s);
             let suf_ids = tok.encode(&suf_s);
             model.generate_multimodal(
@@ -465,7 +538,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
             )?;
         } else {
             let turn_text = format!(
-                "{turn_prefix}<|header_start|>user<|header_end|>\n\n{line}<|eot|><|header_start|>assistant<|header_end|>\n\n"
+                "{turn_prefix}<|start|>user<|message|>{line}<|eot|><|start|>assistant to=user<|message|>"
             );
             let turn_ids = tok.encode(&turn_text);
             model.generate_from_tokens(
@@ -491,6 +564,8 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     let mut mmproj_path: Option<PathBuf> = None;
     let mut draft_model_path: Option<PathBuf> = None;
     let mut draft_tokens: Option<usize> = None;
+    let mut system_prompt: Option<String> = None;
+    let mut system_file: Option<PathBuf> = None;
     let mut host = "127.0.0.1".to_string();
     let mut port = 8080u16;
     let mut model_name = "Muse-Glimmer-1.5-30B".to_string();
@@ -512,6 +587,12 @@ fn cmd_serve(args: &[String]) -> Result<()> {
                         .map_err(|_| Error::InvalidArg("invalid --draft-tokens".into()))?,
                 );
             }
+            "--system" | "-s" | "--sys" | "--system-prompt" => {
+                system_prompt = Some(next_arg(args, &mut i, "--system")?.to_string());
+            }
+            "--system-file" | "--sysf" | "--system-prompt-file" => {
+                system_file = Some(PathBuf::from(next_arg(args, &mut i, "--system-file")?));
+            }
             "--host" => host = next_arg(args, &mut i, "--host")?.to_string(),
             "--port" => {
                 port = next_arg(args, &mut i, "--port")?
@@ -531,6 +612,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     }
 
     let model_dir = model_dir.ok_or_else(|| Error::InvalidArg("--model is required".into()))?;
+    let system_prompt = resolve_system_prompt(system_prompt, system_file)?;
     let model = Arc::new(MuseGlimmerModel::load_with_options(
         &model_dir,
         mmproj_path.as_deref(),
@@ -539,7 +621,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         device,
         threads,
     )?);
-    server::serve(model, model_name, &host, port)
+    server::serve(model, model_name, &host, port, system_prompt)
 }
 
 fn cmd_quantize(args: &[String]) -> Result<()> {

@@ -14,6 +14,8 @@ Options:
 - `--draft-model <PATH>`: Optional DFlash / DFlash-2 drafter (HF directory, `.muse` directory, or `.gguf` file)
 - `--draft-tokens <N>`: Optional number of draft tokens per speculative block (default: `block_size - 1`)
 - `--prompt, -p <TEXT>`: Input prompt
+- `--system, -s, --sys, --system-prompt <TEXT>`: Optional system prompt prepended as `<|start|>system<|message|>...<|eot|>`
+- `--system-file, --sysf, --system-prompt-file <PATH>`: Read the system prompt from a text file
 - `--image, -i <PATH>`: Optional PPM (`P6`/`P3`) or 24/32-bit BMP image
 - `--device <cpu|cuda:N>`: Target device (default `cpu`)
 - `--threads <N>`: CPU thread count (`0` = auto)
@@ -31,7 +33,8 @@ Options:
 muse-me repl --model <DIR> [--draft-model <PATH>] [--temperature 0.7] [--max-tokens 256]
 ```
 
-Reuses the KV cache across turns. Supported commands:
+Reuses the KV cache across turns (also accepts `--system` / `--system-file` on startup). Supported commands:
+- `/system [TEXT]`: Show the active system prompt, update it (`<TEXT>`), or clear it (`/system clear`), resetting the KV cache
 - `/image <PATH>`: Attach an image to the next user turn
 - `/reset`: Clear the KV cache and start a fresh conversation
 - `/help`: Show available commands
@@ -51,8 +54,10 @@ Writes a 64-byte-aligned `model.muse` checkpoint (block-quantizing eligible 2D p
 ### `serve` — OpenAI-Compatible HTTP/1.1 + SSE Server
 
 ```bash
-muse-me serve --model <DIR> [--draft-model <PATH>] --host 127.0.0.1 --port 8080 --model-name Muse-Glimmer-1.5-30B
+muse-me serve --model <DIR> [--draft-model <PATH>] [--system <TEXT>|--system-file <PATH>] --host 127.0.0.1 --port 8080 --model-name Muse-Glimmer-1.5-30B
 ```
+
+When `--system` or `--system-file` is configured, `/v1/chat/completions` prepends it as the default system message only when the request does not already include a `"role": "system"` message.
 
 #### Endpoints
 

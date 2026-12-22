@@ -304,8 +304,15 @@ fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
 pub fn format_chat_template(messages: &[(String, String)], add_generation_prompt: bool) -> String {
     let mut out = String::from("<|begin_of_text|>");
     for (role, content) in messages {
+        if role == "system" && content.is_empty() {
+            continue;
+        }
         out.push_str("<|start|>");
-        out.push_str(role);
+        if role == "assistant" {
+            out.push_str("assistant to=user");
+        } else {
+            out.push_str(role);
+        }
         out.push_str("<|message|>");
         out.push_str(content);
         out.push_str("<|eot|>");
@@ -340,5 +347,23 @@ mod tests {
         let prompt = format_chat_template(&[("user".into(), "hello".into())], true);
         assert!(prompt.starts_with("<|begin_of_text|><|start|>user<|message|>hello<|eot|>"));
         assert!(prompt.ends_with("<|start|>assistant to=user<|message|>"));
+
+        let with_sys = format_chat_template(
+            &[
+                ("system".into(), "You are concise.".into()),
+                ("user".into(), "hi".into()),
+                ("assistant".into(), "hello!".into()),
+                ("user".into(), "bye".into()),
+            ],
+            true,
+        );
+        assert_eq!(
+            with_sys,
+            "<|begin_of_text|><|start|>system<|message|>You are concise.<|eot|>\
+             <|start|>user<|message|>hi<|eot|>\
+             <|start|>assistant to=user<|message|>hello!<|eot|>\
+             <|start|>user<|message|>bye<|eot|>\
+             <|start|>assistant to=user<|message|>"
+        );
     }
 }

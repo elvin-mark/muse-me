@@ -25,6 +25,7 @@ pub fn serve(
     model_name: String,
     host: &str,
     port: u16,
+    default_system_prompt: Option<String>,
 ) -> Result<()> {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)?;
@@ -33,12 +34,16 @@ pub fn serve(
         model.backend.describe()
     );
 
+    let default_sys = Arc::new(default_system_prompt);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let model_ref = Arc::clone(&model);
         let name_ref = model_name.clone();
+        let sys_ref = Arc::clone(&default_sys);
         thread::spawn(move || {
-            if let Err(e) = handle_connection(stream, &model_ref, &name_ref) {
+            if let Err(e) =
+                handle_connection(stream, &model_ref, &name_ref, sys_ref.as_deref())
+            {
                 eprintln!("[server] request error: {e}");
             }
         });
@@ -93,6 +98,7 @@ fn handle_connection(
     mut stream: TcpStream,
     model: &MuseGlimmerModel,
     model_name: &str,
+    default_system_prompt: Option<&str>,
 ) -> Result<()> {
     let Some(req) = read_http_request(&mut stream)? else {
         return Ok(());
@@ -124,7 +130,13 @@ fn handle_connection(
             handle_completions(&mut stream, model, model_name, &req.body)?;
         }
         ("POST", "/v1/chat/completions") => {
-            handle_chat_completions(&mut stream, model, model_name, &req.body)?;
+            handle_chat_completions(
+                &mut stream,
+                model,
+                model_name,
+                &req.body,
+                default_system_prompt,
+            )?;
         }
         _ => {
             let err = r#"{"error":{"message":"Not Found","type":"invalid_request_error"}}"#;
@@ -218,6 +230,7 @@ fn handle_chat_completions(
     model: &MuseGlimmerModel,
     model_name: &str,
     body: &[u8],
+    default_system_prompt: Option<&str>,
 ) -> Result<()> {
     let tok = match model.tokenizer.as_ref() {
         Some(t) => t,
@@ -287,6 +300,12 @@ fn handle_chat_completions(
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
     let params = parse_sampling_params(&json);
+
+    if let Some(sys) = default_system_prompt {
+        if !sys.is_empty() && !messages.iter().any(|(r, _)| r == "system") {
+            messages.insert(0, ("system".to_string(), sys.to_string()));
+        }
+    }
 
     let formatted = format_chat_template(&messages, true);
     let mut stop_tokens = Vec::new();
