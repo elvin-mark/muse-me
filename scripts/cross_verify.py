@@ -168,10 +168,14 @@ def check_close(name: str, a: np.ndarray, b: np.ndarray, atol: float, min_cos: f
 DEVICE = "cpu"
 
 
-def run_verify(args: list[str]):
-    res = subprocess.run([str(BIN), "verify", "--device", DEVICE, *args], capture_output=True, text=True)
+def run_verify_on(device: str, args: list[str]):
+    res = subprocess.run([str(BIN), "verify", "--device", device, *args], capture_output=True, text=True)
     if res.returncode != 0:
-        raise RuntimeError(f"muse-me verify failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        raise RuntimeError(f"muse-me verify ({device}) failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
+
+def run_verify(args: list[str]):
+    run_verify_on(DEVICE, args)
 
 
 def load_dequantized_muse_into_hf(muse_path: Path, hf_model: MuseGlimmerForConditionalGeneration):
@@ -1938,6 +1942,25 @@ def reference_dflash2_draft(target_model, draft_cfg: dict, draft_sd: dict[str, t
         return logits.numpy(), selected
 
 
+def reference_dflash2_draft_multistep(
+    target_model,
+    draft_cfg: dict,
+    draft_sd: dict[str, torch.Tensor],
+    prompt_ids: list[int],
+    steps: int,
+):
+    """Run `steps` consecutive greedy target steps, returning `(logits, selected)` per step."""
+    seq = list(prompt_ids)
+    results = []
+    with torch.no_grad():
+        for _ in range(steps):
+            logits, selected = reference_dflash2_draft(target_model, draft_cfg, draft_sd, seq)
+            results.append((logits, selected))
+            out = target_model(input_ids=torch.tensor([seq], dtype=torch.long), use_cache=False)
+            seq.append(int(torch.argmax(out.logits[0, -1]).item()))
+    return results
+
+
 def export_dflash2_hf(out_dir: Path, draft_cfg: dict, draft_sd: dict[str, torch.Tensor], dtype: torch.dtype):
     from safetensors.torch import save_file
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2232,10 +2255,87 @@ def run_dflash2_parity_suite():
             )
             print(f"  [PASS] dflash2 lossless greedy decode ({label}): 12/12 tokens identical")
 
+        # Multi-step incremental KV-cache injection + sliding-window wrap-around parity
+        multi_steps = 4
+        stride = n_pred * tcfg.vocab_size + n_pred
+        for label, dpath, ref_sd, atol in [
+            ("HF F32", draft_hf_f32, draft_sd_f32, 1e-4),
+            ("GGUF Q8_0", draft_gguf_q8, draft_sd_gguf_q8, 1e-1),
+        ]:
+            pt_steps = reference_dflash2_draft_multistep(
+                hf_target, draft_cfg, ref_sd, prompt_ids, multi_steps
+            )
+            out_multi = tmpdir / f"draft_multi_{label.replace(' ', '_')}.bin"
+            run_verify([
+                "--model", str(target_dir),
+                "--draft-model", str(dpath),
+                "--mode", "dflash-draft",
+                "--tokens", ",".join(str(x) for x in prompt_ids),
+                "--decode-steps", str(multi_steps),
+                "--output", str(out_multi),
+            ])
+            raw = np.fromfile(out_multi, dtype=np.float32)
+            assert raw.size == multi_steps * stride, f"unexpected multi-step output size {raw.size}"
+            for s in range(multi_steps):
+                chunk = raw[s * stride : (s + 1) * stride]
+                rust_logits = chunk[: n_pred * tcfg.vocab_size].reshape(n_pred, tcfg.vocab_size)
+                rust_sel = [int(x) for x in chunk[n_pred * tcfg.vocab_size :]]
+                pt_logits, pt_sel = pt_steps[s]
+                check_close(
+                    f"dflash2 multi-step[{s}] ({label}, {DEVICE})",
+                    pt_logits,
+                    rust_logits,
+                    atol=atol,
+                    min_cos=0.998,
+                )
+                assert rust_sel == pt_sel, (
+                    f"dflash2 multi-step[{s}] selector mismatch ({label}): rust={rust_sel} vs pt={pt_sel}"
+                )
+            print(f"  [PASS] dflash2 multi-step KV injection + sliding window ({label}, {multi_steps} steps)")
+
+        # Direct CPU vs CUDA parity check when running on CUDA
+        if DEVICE.startswith("cuda"):
+            for label, dpath, atol in [
+                ("HF F32", draft_hf_f32, 1e-3),
+                ("GGUF Q4_0", draft_gguf_q4, 5e-3),
+            ]:
+                out_cpu = tmpdir / f"draft_cpu_{label.replace(' ', '_')}.bin"
+                out_gpu = tmpdir / f"draft_gpu_{label.replace(' ', '_')}.bin"
+                common_args = [
+                    "--model", str(target_dir),
+                    "--draft-model", str(dpath),
+                    "--mode", "dflash-draft",
+                    "--tokens", ",".join(str(x) for x in prompt_ids),
+                    "--decode-steps", str(multi_steps),
+                ]
+                run_verify_on("cpu", [*common_args, "--output", str(out_cpu)])
+                run_verify_on(DEVICE, [*common_args, "--output", str(out_gpu)])
+                raw_cpu = np.fromfile(out_cpu, dtype=np.float32)
+                raw_gpu = np.fromfile(out_gpu, dtype=np.float32)
+                for s in range(multi_steps):
+                    c_chunk = raw_cpu[s * stride : (s + 1) * stride]
+                    g_chunk = raw_gpu[s * stride : (s + 1) * stride]
+                    c_logits = c_chunk[: n_pred * tcfg.vocab_size].reshape(n_pred, tcfg.vocab_size)
+                    g_logits = g_chunk[: n_pred * tcfg.vocab_size].reshape(n_pred, tcfg.vocab_size)
+                    c_sel = [int(x) for x in c_chunk[n_pred * tcfg.vocab_size :]]
+                    g_sel = [int(x) for x in g_chunk[n_pred * tcfg.vocab_size :]]
+                    check_close(
+                        f"dflash2 CPU vs {DEVICE} step[{s}] ({label})",
+                        c_logits,
+                        g_logits,
+                        atol=atol,
+                        min_cos=0.9999,
+                    )
+                    assert c_sel == g_sel, (
+                        f"dflash2 CPU vs {DEVICE} selector mismatch step[{s}] ({label}): cpu={c_sel} vs gpu={g_sel}"
+                    )
+                print(f"  [PASS] dflash2 CPU vs {DEVICE} exact parity ({label}, {multi_steps} steps)")
+
         # Smoke test CLI `run --draft-model`
         cli_res = subprocess.run(
             [
                 str(BIN), "run",
+                "--device", DEVICE,
                 "--model", str(target_dir),
                 "--draft-model", str(draft_gguf_q8),
                 "--prompt", "hello",
@@ -2245,7 +2345,7 @@ def run_dflash2_parity_suite():
             text=True,
             check=True,
         )
-        print(f"  [cli run + dflash2 gguf] succeeded (stderr tail: {cli_res.stderr.strip().splitlines()[-1]})")
+        print(f"  [cli run + dflash2 gguf ({DEVICE})] succeeded (stderr tail: {cli_res.stderr.strip().splitlines()[-1]})")
 
 
 def main():
@@ -2253,6 +2353,7 @@ def main():
     parser = argparse.ArgumentParser(description="Cross-verify muse-me against official HuggingFace Transformers.")
     parser.add_argument("--device", default="cpu", help="Target device: cpu or cuda:0 (default: cpu)")
     parser.add_argument("--skip-build", action="store_true", help="Skip cargo build --release")
+    parser.add_argument("--only-dflash", action="store_true", help="Run only the DFlash-2 drafter parity suite")
     args = parser.parse_args()
     DEVICE = args.device
 
@@ -2262,6 +2363,11 @@ def main():
             cmd.extend(["--features", "cuda"])
         print(f"Building muse-me ({' '.join(cmd)})...")
         subprocess.run(cmd, cwd=ROOT, check=True)
+
+    if args.only_dflash:
+        run_dflash2_parity_suite()
+        print(f"\nDFLASH-2 CROSS-VERIFICATION SUITE ON {DEVICE.upper()} PASSED!")
+        return
 
     run_parity_suite(torch.float32, atol=1e-4)
     run_parity_suite(torch.bfloat16, atol=3e-2)

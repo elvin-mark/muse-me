@@ -842,32 +842,38 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                 .drafter
                 .as_ref()
                 .ok_or_else(|| Error::InvalidArg("--draft-model required for dflash-draft".into()))?;
-            let mut session = model.new_session(tokens.len() + drafter.config.block_size + 16);
-            model.prefill_tokens(&mut session, &tokens, 0)?;
-            let anchor = argmax(&session.logits);
-            let anchor_pos = session.kv.current_pos();
+            let steps = decode_steps.max(1);
             let block_size = drafter.config.block_size;
-            let drafted = {
-                let ds = session.dflash.as_mut().unwrap();
-                drafter.draft_block(
-                    ds,
-                    &model.config.text,
-                    &model.store,
-                    &model.decoder,
-                    &model.backend,
-                    anchor,
-                    anchor_pos,
-                    block_size,
-                )?
-            };
             let n_pred = block_size - 1;
             let vocab = model.config.text.vocab_size;
-            let mut payload = Vec::with_capacity(n_pred * vocab + n_pred);
-            payload.extend_from_slice(
-                &session.dflash.as_ref().unwrap().scratch.draft_logits[..n_pred * vocab],
-            );
-            for tid in drafted {
-                payload.push(tid as f32);
+            let mut session = model.new_session(tokens.len() + steps + block_size + 16);
+            model.prefill_tokens(&mut session, &tokens, 0)?;
+            let mut payload = Vec::with_capacity(steps * (n_pred * vocab + n_pred));
+            for step in 0..steps {
+                let anchor = argmax(&session.logits);
+                let anchor_pos = session.kv.current_pos();
+                let drafted = {
+                    let ds = session.dflash.as_mut().unwrap();
+                    drafter.draft_block(
+                        ds,
+                        &model.config.text,
+                        &model.store,
+                        &model.decoder,
+                        &model.backend,
+                        anchor,
+                        anchor_pos,
+                        block_size,
+                    )?
+                };
+                payload.extend_from_slice(
+                    &session.dflash.as_ref().unwrap().scratch.draft_logits[..n_pred * vocab],
+                );
+                for tid in drafted {
+                    payload.push(tid as f32);
+                }
+                if step + 1 < steps {
+                    model.decode_step(&mut session, anchor, anchor_pos)?;
+                }
             }
             write_f32_bin(&output_path, &payload)?;
         }
