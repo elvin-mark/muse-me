@@ -114,10 +114,14 @@ impl DraftRopeCache {
 
 /// Optional DFlash-2 grouped dynamic local convolution weights for one sublayer.
 struct DraftConvWeights {
-    /// Materialized `[num_groups * kernel_size]` base kernel coefficients.
+    /// Materialized base kernel (`[2, K, H]` for pre+post per-channel, or `[G, K]` for single per-group).
     base_kernel: Vec<f32>,
-    /// Handle to `[num_groups * kernel_size, hidden_size]` dynamic delta projection.
+    /// Handle to `[2 * G * K, H]` (pre+post) or `[G * K, H]` (single) dynamic delta projection.
     kernel_proj: TensorHandle,
+    /// True when `kernel_proj` produces `[2 * G * K]` (pre-sublayer + post-sublayer).
+    is_pre_post: bool,
+    /// True when `base_kernel` is per-channel (`[2, K, H]` or `[K, H]`) instead of per-group (`[G, K]`).
+    base_per_channel: bool,
 }
 
 struct DraftLayerWeights {
@@ -319,7 +323,7 @@ impl DFlashScratch {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
         let n_groups = (h / cfg.conv_group_size.max(1)).max(1);
-        let conv_delta_dim = n_groups * cfg.conv_kernel_size.max(1);
+        let conv_delta_dim = 2 * n_groups * cfg.conv_kernel_size.max(1);
 
         self.block_embeds.resize(block_size * h, 0.0);
         if n_new_ctx > 0 {
@@ -477,7 +481,12 @@ impl DFlashDrafter {
         }
 
         let fc_handle = resolve_draft_handle(&store, "fc.weight")?;
-        let hidden_norm = get_draft_tensor(&store, "hidden_norm.weight")?.to_f32_vec();
+        let hidden_norm = try_draft_tensor(&store, "hidden_norm.weight")
+            .or_else(|| try_draft_tensor(&store, "enc.output_norm.weight"))
+            .ok_or_else(|| {
+                Error::Model("missing drafter weight tensor 'hidden_norm.weight'".into())
+            })?
+            .to_f32_vec();
         let final_norm = get_draft_tensor(&store, "norm.weight")?.to_f32_vec();
         let embed_handle = try_resolve_draft_handle(&store, "embed_tokens.weight");
         let lm_head_handle = try_resolve_draft_handle(&store, "lm_head.weight");
@@ -514,8 +523,8 @@ impl DFlashDrafter {
             let w_mu = resolve_draft_handle(&store, &format!("layers.{l}.mlp.up_proj.weight"))?;
             let w_md = resolve_draft_handle(&store, &format!("layers.{l}.mlp.down_proj.weight"))?;
 
-            let attn_conv = load_optional_conv(&store, l, "attn_conv")?;
-            let mlp_conv = load_optional_conv(&store, l, "mlp_conv")?;
+            let attn_conv = load_optional_conv(&store, l, "attn_conv", &config)?;
+            let mlp_conv = load_optional_conv(&store, l, "mlp_conv", &config)?;
 
             layers.push(DraftLayerWeights {
                 input_layernorm,
@@ -580,10 +589,14 @@ impl DFlashDrafter {
                     attn_conv: l.attn_conv.as_ref().map(|c| DFlashConvUploadSpec {
                         base_kernel: &c.base_kernel,
                         kernel_proj: drafter.store.view(c.kernel_proj),
+                        is_pre_post: c.is_pre_post,
+                        base_per_channel: c.base_per_channel,
                     }),
                     mlp_conv: l.mlp_conv.as_ref().map(|c| DFlashConvUploadSpec {
                         base_kernel: &c.base_kernel,
                         kernel_proj: drafter.store.view(c.kernel_proj),
+                        is_pre_post: c.is_pre_post,
+                        base_per_channel: c.base_per_channel,
                     }),
                 })
                 .collect();
@@ -859,7 +872,7 @@ impl DFlashDrafter {
                 }
             }
 
-            // Pre-attention standard RMSNorm
+            // Pre-attention standard RMSNorm + optional DFlash-2 pre-attention grouped conv
             scalar::rmsnorm(
                 &mut scratch.norm_x[..block_size * h],
                 &scratch.x[..block_size * h],
@@ -868,6 +881,39 @@ impl DFlashDrafter {
                 h,
                 cfg.rms_norm_eps,
             );
+            let attn_in: &[f32] = if let Some(ref conv) = layer.attn_conv {
+                if conv.is_pre_post {
+                    let stride = 2 * conv_delta_dim;
+                    let w_cp = self.store.view(conv.kernel_proj);
+                    cpu.gemm(
+                        &mut scratch.conv_delta[..block_size * stride],
+                        &scratch.norm_x[..block_size * h],
+                        &w_cp,
+                        None,
+                        block_size,
+                        stride,
+                        h,
+                    );
+                    apply_grouped_conv_cpu(
+                        &mut scratch.conv_out[..block_size * h],
+                        &scratch.norm_x[..block_size * h],
+                        &conv.base_kernel,
+                        &scratch.conv_delta[..block_size * stride],
+                        block_size,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        conv.base_per_channel,
+                        0,
+                        stride,
+                    );
+                    &scratch.conv_out[..block_size * h]
+                } else {
+                    &scratch.norm_x[..block_size * h]
+                }
+            } else {
+                &scratch.norm_x[..block_size * h]
+            };
 
             // Q, K, V projections for current block
             let wq = self.store.view(layer.wq);
@@ -888,7 +934,7 @@ impl DFlashDrafter {
                     n: kv_dim,
                 },
             ];
-            cpu.gemm_multi(&scratch.norm_x[..block_size * h], &mut qkv_outs, block_size, h);
+            cpu.gemm_multi(attn_in, &mut qkv_outs, block_size, h);
 
             // Optional QK-norm (Qwen3-style)
             if let Some(ref wqn) = layer.q_norm {
@@ -981,28 +1027,53 @@ impl DFlashDrafter {
                 q_dim,
             );
 
-            // Optional DFlash-2 grouped local convolution + residual add
+            // Optional DFlash-2 post-attention grouped local convolution + residual add
             if let Some(ref conv) = layer.attn_conv {
-                let w_cp = self.store.view(conv.kernel_proj);
-                cpu.gemm(
-                    &mut scratch.conv_delta[..block_size * conv_delta_dim],
-                    &scratch.proj_out[..block_size * h],
-                    &w_cp,
-                    None,
-                    block_size,
-                    conv_delta_dim,
-                    h,
-                );
-                apply_grouped_conv_cpu(
-                    &mut scratch.conv_out[..block_size * h],
-                    &scratch.proj_out[..block_size * h],
-                    &conv.base_kernel,
-                    &scratch.conv_delta[..block_size * conv_delta_dim],
-                    block_size,
-                    h,
-                    cfg.conv_group_size,
-                    cfg.conv_kernel_size,
-                );
+                if conv.is_pre_post {
+                    let stride = 2 * conv_delta_dim;
+                    let base_post_off = if conv.base_per_channel {
+                        cfg.conv_kernel_size * h
+                    } else {
+                        conv_delta_dim
+                    };
+                    apply_grouped_conv_cpu(
+                        &mut scratch.conv_out[..block_size * h],
+                        &scratch.proj_out[..block_size * h],
+                        &conv.base_kernel[base_post_off..],
+                        &scratch.conv_delta[..block_size * stride],
+                        block_size,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        conv.base_per_channel,
+                        conv_delta_dim,
+                        stride,
+                    );
+                } else {
+                    let w_cp = self.store.view(conv.kernel_proj);
+                    cpu.gemm(
+                        &mut scratch.conv_delta[..block_size * conv_delta_dim],
+                        &scratch.proj_out[..block_size * h],
+                        &w_cp,
+                        None,
+                        block_size,
+                        conv_delta_dim,
+                        h,
+                    );
+                    apply_grouped_conv_cpu(
+                        &mut scratch.conv_out[..block_size * h],
+                        &scratch.proj_out[..block_size * h],
+                        &conv.base_kernel,
+                        &scratch.conv_delta[..block_size * conv_delta_dim],
+                        block_size,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        conv.base_per_channel,
+                        0,
+                        conv_delta_dim,
+                    );
+                }
                 scalar::vec_add_inplace(
                     &mut scratch.x[..block_size * h],
                     &scratch.conv_out[..block_size * h],
@@ -1014,7 +1085,7 @@ impl DFlashDrafter {
                 );
             }
 
-            // Pre-MLP standard RMSNorm + SwiGLU MLP
+            // Pre-MLP standard RMSNorm + optional DFlash-2 pre-MLP grouped conv + SwiGLU MLP
             scalar::rmsnorm(
                 &mut scratch.norm_x[..block_size * h],
                 &scratch.x[..block_size * h],
@@ -1023,6 +1094,39 @@ impl DFlashDrafter {
                 h,
                 cfg.rms_norm_eps,
             );
+            let mlp_in: &[f32] = if let Some(ref conv) = layer.mlp_conv {
+                if conv.is_pre_post {
+                    let stride = 2 * conv_delta_dim;
+                    let w_cp = self.store.view(conv.kernel_proj);
+                    cpu.gemm(
+                        &mut scratch.conv_delta[..block_size * stride],
+                        &scratch.norm_x[..block_size * h],
+                        &w_cp,
+                        None,
+                        block_size,
+                        stride,
+                        h,
+                    );
+                    apply_grouped_conv_cpu(
+                        &mut scratch.conv_out[..block_size * h],
+                        &scratch.norm_x[..block_size * h],
+                        &conv.base_kernel,
+                        &scratch.conv_delta[..block_size * stride],
+                        block_size,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        conv.base_per_channel,
+                        0,
+                        stride,
+                    );
+                    &scratch.conv_out[..block_size * h]
+                } else {
+                    &scratch.norm_x[..block_size * h]
+                }
+            } else {
+                &scratch.norm_x[..block_size * h]
+            };
             let w_mg = self.store.view(layer.w_mg);
             let w_mu = self.store.view(layer.w_mu);
             let w_md = self.store.view(layer.w_md);
@@ -1038,12 +1142,7 @@ impl DFlashDrafter {
                     n: inter,
                 },
             ];
-            cpu.gemm_multi(
-                &scratch.norm_x[..block_size * h],
-                &mut mlp_outs,
-                block_size,
-                h,
-            );
+            cpu.gemm_multi(mlp_in, &mut mlp_outs, block_size, h);
             scalar::swiglu_inplace(
                 &mut scratch.mlp_gate[..block_size * inter],
                 &scratch.mlp_up[..block_size * inter],
@@ -1058,28 +1157,53 @@ impl DFlashDrafter {
                 inter,
             );
 
-            // Optional DFlash-2 MLP grouped local convolution + residual add
+            // Optional DFlash-2 post-MLP grouped local convolution + residual add
             if let Some(ref conv) = layer.mlp_conv {
-                let w_cp = self.store.view(conv.kernel_proj);
-                cpu.gemm(
-                    &mut scratch.conv_delta[..block_size * conv_delta_dim],
-                    &scratch.mlp_down[..block_size * h],
-                    &w_cp,
-                    None,
-                    block_size,
-                    conv_delta_dim,
-                    h,
-                );
-                apply_grouped_conv_cpu(
-                    &mut scratch.conv_out[..block_size * h],
-                    &scratch.mlp_down[..block_size * h],
-                    &conv.base_kernel,
-                    &scratch.conv_delta[..block_size * conv_delta_dim],
-                    block_size,
-                    h,
-                    cfg.conv_group_size,
-                    cfg.conv_kernel_size,
-                );
+                if conv.is_pre_post {
+                    let stride = 2 * conv_delta_dim;
+                    let base_post_off = if conv.base_per_channel {
+                        cfg.conv_kernel_size * h
+                    } else {
+                        conv_delta_dim
+                    };
+                    apply_grouped_conv_cpu(
+                        &mut scratch.conv_out[..block_size * h],
+                        &scratch.mlp_down[..block_size * h],
+                        &conv.base_kernel[base_post_off..],
+                        &scratch.conv_delta[..block_size * stride],
+                        block_size,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        conv.base_per_channel,
+                        conv_delta_dim,
+                        stride,
+                    );
+                } else {
+                    let w_cp = self.store.view(conv.kernel_proj);
+                    cpu.gemm(
+                        &mut scratch.conv_delta[..block_size * conv_delta_dim],
+                        &scratch.mlp_down[..block_size * h],
+                        &w_cp,
+                        None,
+                        block_size,
+                        conv_delta_dim,
+                        h,
+                    );
+                    apply_grouped_conv_cpu(
+                        &mut scratch.conv_out[..block_size * h],
+                        &scratch.mlp_down[..block_size * h],
+                        &conv.base_kernel,
+                        &scratch.conv_delta[..block_size * conv_delta_dim],
+                        block_size,
+                        h,
+                        cfg.conv_group_size,
+                        cfg.conv_kernel_size,
+                        conv.base_per_channel,
+                        0,
+                        conv_delta_dim,
+                    );
+                }
                 scalar::vec_add_inplace(
                     &mut scratch.x[..block_size * h],
                     &scratch.conv_out[..block_size * h],
@@ -1236,7 +1360,8 @@ impl DFlashDrafter {
 }
 
 /// Causal dynamic grouped depthwise convolution:
-/// `out[t, c] = sum_{j=0..K-1, t>=j} (base_kernel[g, j] + delta[t, g*K + j]) * x[t - j, c]`
+/// `out[t, c] = sum_{j=0..K-1, t>=j} (base[j, c] + delta[t, delta_offset + g*K + j]) * x[t - j, c]`
+/// (when `base_per_channel == true`, `base_kernel` is `[K, H]`; otherwise `[G, K]`).
 #[allow(clippy::too_many_arguments)]
 fn apply_grouped_conv_cpu(
     out: &mut [f32],
@@ -1247,21 +1372,28 @@ fn apply_grouped_conv_cpu(
     hidden_size: usize,
     group_size: usize,
     kernel_size: usize,
+    base_per_channel: bool,
+    delta_offset: usize,
+    delta_stride: usize,
 ) {
     let n_groups = (hidden_size / group_size.max(1)).max(1);
-    let delta_stride = n_groups * kernel_size;
     for t in 0..block_size {
-        let d_row = &delta[t * delta_stride..(t + 1) * delta_stride];
+        let d_row = &delta[t * delta_stride + delta_offset..];
         let out_row = &mut out[t * hidden_size..(t + 1) * hidden_size];
         for g in 0..n_groups {
             let c_start = g * group_size;
             let c_end = (c_start + group_size).min(hidden_size);
-            let b_off = g * kernel_size;
+            let d_off = g * kernel_size;
             for c in c_start..c_end {
                 let mut sum = 0.0f32;
                 for j in 0..kernel_size {
                     if t >= j {
-                        let coeff = base_kernel[b_off + j] + d_row[b_off + j];
+                        let b = if base_per_channel {
+                            base_kernel[j * hidden_size + c]
+                        } else {
+                            base_kernel[d_off + j]
+                        };
+                        let coeff = b + d_row[d_off + j];
                         sum += coeff * x[(t - j) * hidden_size + c];
                     }
                 }
@@ -1308,9 +1440,18 @@ fn load_optional_conv(
     store: &SafetensorsStore,
     layer: usize,
     conv_name: &str,
+    cfg: &DFlashConfig,
 ) -> Result<Option<DraftConvWeights>> {
-    let bk_suffix = format!("layers.{layer}.{conv_name}.base_kernel");
-    let Some(bk_view) = try_draft_tensor(store, &bk_suffix) else {
+    let alt_name = if conv_name == "attn_conv" {
+        "attention_conv"
+    } else {
+        "ffn_conv"
+    };
+    let bk_view = try_draft_tensor(store, &format!("layers.{layer}.{conv_name}.base_kernel"))
+        .or_else(|| try_draft_tensor(store, &format!("layers.{layer}.{alt_name}.base_kernel")))
+        .or_else(|| try_draft_tensor(store, &format!("layers.{layer}.{conv_name}_base")))
+        .or_else(|| try_draft_tensor(store, &format!("layers.{layer}.{alt_name}_base")));
+    let Some(bk_view) = bk_view else {
         return Ok(None);
     };
     let proj = try_resolve_draft_handle(
@@ -1318,27 +1459,63 @@ fn load_optional_conv(
         &format!("layers.{layer}.{conv_name}.kernel_projection.weight"),
     )
     .or_else(|| {
+        try_resolve_draft_handle(
+            store,
+            &format!("layers.{layer}.{alt_name}.kernel_projection.weight"),
+        )
+    })
+    .or_else(|| {
         try_resolve_draft_handle(store, &format!("layers.{layer}.{conv_name}_proj.weight"))
+    })
+    .or_else(|| {
+        try_resolve_draft_handle(store, &format!("layers.{layer}.{alt_name}_proj.weight"))
     })
     .ok_or_else(|| {
         Error::Model(format!(
-            "found drafter {bk_suffix} but missing kernel_projection.weight"
+            "found drafter layers.{layer}.{conv_name} base_kernel but missing kernel_projection.weight"
         ))
     })?;
+
+    let base_kernel = bk_view.to_f32_vec();
+    let proj_shape = store.view(proj).shape;
+    let n_groups = (cfg.hidden_size / cfg.conv_group_size.max(1)).max(1);
+    let single_delta = n_groups * cfg.conv_kernel_size.max(1);
+    let is_pre_post = proj_shape.first().copied().unwrap_or(0) == 2 * single_delta;
+    let per_ch_single = cfg.conv_kernel_size.max(1) * cfg.hidden_size;
+    let base_per_channel =
+        base_kernel.len() == per_ch_single || base_kernel.len() == 2 * per_ch_single;
+
     Ok(Some(DraftConvWeights {
-        base_kernel: bk_view.to_f32_vec(),
+        base_kernel,
         kernel_proj: proj,
+        is_pre_post,
+        base_per_channel,
     }))
 }
 
 fn load_optional_selector(store: &SafetensorsStore) -> Result<Option<CandidateSelectorWeights>> {
     let Some(hidden_proj) =
         try_resolve_draft_handle(store, "candidate_selector.hidden_projection.weight")
+            .or_else(|| try_resolve_draft_handle(store, "selector_hidden.weight"))
     else {
         return Ok(None);
     };
-    let pred_codebook = resolve_draft_handle(store, "candidate_selector.predecessor_codebook")?;
-    let succ_codebook = resolve_draft_handle(store, "candidate_selector.successor_codebook")?;
+    let pred_codebook =
+        try_resolve_draft_handle(store, "candidate_selector.predecessor_codebook")
+            .or_else(|| try_resolve_draft_handle(store, "selector_predecessor.weight"))
+            .ok_or_else(|| {
+                Error::Model(
+                    "missing drafter weight tensor 'candidate_selector.predecessor_codebook'".into(),
+                )
+            })?;
+    let succ_codebook =
+        try_resolve_draft_handle(store, "candidate_selector.successor_codebook")
+            .or_else(|| try_resolve_draft_handle(store, "selector_successor.weight"))
+            .ok_or_else(|| {
+                Error::Model(
+                    "missing drafter weight tensor 'candidate_selector.successor_codebook'".into(),
+                )
+            })?;
     Ok(Some(CandidateSelectorWeights {
         hidden_proj,
         pred_codebook,
@@ -1357,12 +1534,25 @@ mod tests {
         let base_kernel = [1.0f32, 0.0, 1.0, 0.0]; // identity
         let delta_zero = [0.0f32; 8];
         let mut out = [0.0f32; 8];
-        apply_grouped_conv_cpu(&mut out, &x, &base_kernel, &delta_zero, 2, 4, 2, 2);
+        apply_grouped_conv_cpu(&mut out, &x, &base_kernel, &delta_zero, 2, 4, 2, 2, false, 0, 4);
         assert_eq!(out, x);
 
         // Non-zero second tap on group 0 (+0.5) and group 1 (-0.25) at t=1
         let delta = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, -0.25];
-        apply_grouped_conv_cpu(&mut out, &x, &base_kernel, &delta, 2, 4, 2, 2);
+        apply_grouped_conv_cpu(&mut out, &x, &base_kernel, &delta, 2, 4, 2, 2, false, 0, 4);
+        assert_eq!(&out[0..4], &[1.0, 2.0, 3.0, 4.0]);
+        assert!((out[4] - 10.5).abs() < 1e-6);
+        assert!((out[5] - 21.0).abs() < 1e-6);
+        assert!((out[6] - 29.25).abs() < 1e-6);
+        assert!((out[7] - 39.0).abs() < 1e-6);
+
+        // Pre+post per-channel base_kernel `[K, H]` with delta_offset=4, delta_stride=8
+        let base_ch = [1.0f32, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        let delta_pp = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, // t=0: pre(4) + post(4)
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, -0.25, // t=1: pre(4) + post(4)
+        ];
+        apply_grouped_conv_cpu(&mut out, &x, &base_ch, &delta_pp, 2, 4, 2, 2, true, 4, 8);
         assert_eq!(&out[0..4], &[1.0, 2.0, 3.0, 4.0]);
         assert!((out[4] - 10.5).abs() < 1e-6);
         assert!((out[5] - 21.0).abs() < 1e-6);

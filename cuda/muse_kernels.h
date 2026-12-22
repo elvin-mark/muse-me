@@ -260,6 +260,8 @@ int muse_cuda_gqa_dflash(
 );
 
 // DFlash-2 causal dynamic grouped depthwise convolution across `block_size` tokens.
+// When `base_per_channel != 0`, `d_base_kernel` is `[kernel_size, hidden_size]`;
+// otherwise it is `[num_groups, kernel_size]`.
 int muse_cuda_dflash_grouped_conv(
     float *d_out,
     const float *d_x,
@@ -268,7 +270,10 @@ int muse_cuda_dflash_grouped_conv(
     int block_size,
     int hidden_size,
     int group_size,
-    int kernel_size
+    int kernel_size,
+    int base_per_channel,
+    int delta_offset,
+    int delta_stride
 );
 
 #ifdef __cplusplus

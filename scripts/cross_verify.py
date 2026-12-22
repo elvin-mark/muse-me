@@ -1742,12 +1742,12 @@ def build_synthetic_dflash2_drafter(target_cfg, dtype: torch.dtype = torch.float
         sd[f"layers.{l}.mlp.up_proj.weight"] = randn((inter, h), 0.05)
         sd[f"layers.{l}.mlp.down_proj.weight"] = randn((h, inter), 0.05)
 
-        bk = torch.zeros((n_groups, conv_kernel_size), dtype=torch.float32)
-        bk[:, 0] = 1.0
-        bk[:, 1] = 0.08
+        bk = torch.zeros((2, conv_kernel_size, h), dtype=torch.float32)
+        bk[:, 0, :] = 1.0
+        bk[:, 1, :] = 0.08
         for cname in ("attn_conv", "mlp_conv"):
             sd[f"layers.{l}.{cname}.base_kernel"] = bk.clone().to(dtype)
-            sd[f"layers.{l}.{cname}.kernel_projection.weight"] = randn((conv_delta_dim, h), 0.02)
+            sd[f"layers.{l}.{cname}.kernel_projection.weight"] = randn((2 * conv_delta_dim, h), 0.02)
 
     sd["candidate_selector.hidden_projection.weight"] = randn((selector_rank, h), 0.05)
     sd["candidate_selector.predecessor_codebook"] = randn((vocab, selector_rank), 0.05)
@@ -1775,15 +1775,17 @@ def _pt_apply_neox_rope(x: torch.Tensor, positions: torch.Tensor, theta: float) 
 
 
 def _pt_grouped_conv(x: torch.Tensor, base_kernel: torch.Tensor, delta: torch.Tensor, group_size: int, kernel_size: int) -> torch.Tensor:
-    # x: [B, H], base_kernel: [G, K], delta: [B, G*K]
+    # x: [B, H], base_kernel: [K, H] (per-channel) or [G, K] (per-group), delta: [B, G*K]
     B, H = x.shape
     G = H // group_size
     d = delta.view(B, G, kernel_size)
     out = torch.zeros_like(x)
+    per_ch = (base_kernel.shape == (kernel_size, H))
     for t in range(B):
         for j in range(kernel_size):
             if t >= j:
-                coeff = (base_kernel[:, j] + d[t, :, j]).repeat_interleave(group_size)
+                b = base_kernel[j] if per_ch else base_kernel[:, j].repeat_interleave(group_size)
+                coeff = b + d[t, :, j].repeat_interleave(group_size)
                 out[t] = out[t] + coeff * x[t - j]
     return out
 
@@ -1860,6 +1862,12 @@ def reference_dflash2_draft(target_model, draft_cfg: dict, draft_sd: dict[str, t
             k_ctx = _pt_apply_neox_rope(_pt_rmsnorm(k_ctx, k_norm_w, eps), ctx_pos, theta)
 
             u = _pt_rmsnorm(x, draft_sd[f"layers.{l}.input_layernorm.weight"], eps)
+            attn_delta = None
+            if f"layers.{l}.attn_conv.base_kernel" in draft_sd:
+                bk_a = draft_sd[f"layers.{l}.attn_conv.base_kernel"].float()
+                attn_delta = u @ draft_sd[f"layers.{l}.attn_conv.kernel_projection.weight"].float().T
+                half_d = attn_delta.shape[-1] // 2
+                u = _pt_grouped_conv(u, bk_a[0], attn_delta[:, :half_d], conv_g, conv_k)
             q = (u @ wq.T).view(block_size, n_heads, head_dim)
             k_blk = (u @ wk.T).view(block_size, n_kv, head_dim)
             v_blk = (u @ wv.T).view(block_size, n_kv, head_dim)
@@ -1879,18 +1887,26 @@ def reference_dflash2_draft(target_model, draft_cfg: dict, draft_sd: dict[str, t
                     attn_out[t, head] = probs @ v_all[:, kv_h]
 
             proj_out = attn_out.reshape(block_size, n_heads * head_dim) @ wo.T
-            if f"layers.{l}.attn_conv.base_kernel" in draft_sd:
-                delta = proj_out @ draft_sd[f"layers.{l}.attn_conv.kernel_projection.weight"].float().T
-                proj_out = _pt_grouped_conv(proj_out, draft_sd[f"layers.{l}.attn_conv.base_kernel"].float(), delta, conv_g, conv_k)
+            if attn_delta is not None:
+                bk_a = draft_sd[f"layers.{l}.attn_conv.base_kernel"].float()
+                half_d = attn_delta.shape[-1] // 2
+                proj_out = _pt_grouped_conv(proj_out, bk_a[1], attn_delta[:, half_d:], conv_g, conv_k)
             x = x + proj_out
 
             z = _pt_rmsnorm(x, draft_sd[f"layers.{l}.post_attention_layernorm.weight"], eps)
+            mlp_delta = None
+            if f"layers.{l}.mlp_conv.base_kernel" in draft_sd:
+                bk_m = draft_sd[f"layers.{l}.mlp_conv.base_kernel"].float()
+                mlp_delta = z @ draft_sd[f"layers.{l}.mlp_conv.kernel_projection.weight"].float().T
+                half_d = mlp_delta.shape[-1] // 2
+                z = _pt_grouped_conv(z, bk_m[0], mlp_delta[:, :half_d], conv_g, conv_k)
             mg = z @ draft_sd[f"layers.{l}.mlp.gate_proj.weight"].float().T
             mu = z @ draft_sd[f"layers.{l}.mlp.up_proj.weight"].float().T
             md = (torch.nn.functional.silu(mg) * mu) @ draft_sd[f"layers.{l}.mlp.down_proj.weight"].float().T
-            if f"layers.{l}.mlp_conv.base_kernel" in draft_sd:
-                delta = md @ draft_sd[f"layers.{l}.mlp_conv.kernel_projection.weight"].float().T
-                md = _pt_grouped_conv(md, draft_sd[f"layers.{l}.mlp_conv.base_kernel"].float(), delta, conv_g, conv_k)
+            if mlp_delta is not None:
+                bk_m = draft_sd[f"layers.{l}.mlp_conv.base_kernel"].float()
+                half_d = mlp_delta.shape[-1] // 2
+                md = _pt_grouped_conv(md, bk_m[1], mlp_delta[:, half_d:], conv_g, conv_k)
             x = x + md
 
         final_h = _pt_rmsnorm(x, draft_sd["norm.weight"], eps)
@@ -1930,20 +1946,24 @@ def export_dflash2_hf(out_dir: Path, draft_cfg: dict, draft_sd: dict[str, torch.
 
 def _draft_hf_name_to_gguf(name: str) -> str:
     if name == "fc.weight":
-        return "dflash.fc.weight"
+        return "fc.weight"
     if name == "hidden_norm.weight":
-        return "dflash.hidden_norm.weight"
+        return "enc.output_norm.weight"
     if name == "norm.weight":
         return "output_norm.weight"
-    if name.startswith("candidate_selector."):
-        return "dflash." + name
+    if name == "candidate_selector.hidden_projection.weight":
+        return "selector_hidden.weight"
+    if name == "candidate_selector.predecessor_codebook":
+        return "selector_predecessor.weight"
+    if name == "candidate_selector.successor_codebook":
+        return "selector_successor.weight"
     if name.startswith("layers."):
         parts = name.split(".", 2)
         l = parts[1]
         suf = parts[2]
         m = {
             "input_layernorm.weight": "attn_norm.weight",
-            "post_attention_layernorm.weight": "post_attention_norm.weight",
+            "post_attention_layernorm.weight": "ffn_norm.weight",
             "self_attn.q_proj.weight": "attn_q.weight",
             "self_attn.k_proj.weight": "attn_k.weight",
             "self_attn.v_proj.weight": "attn_v.weight",
@@ -1953,10 +1973,10 @@ def _draft_hf_name_to_gguf(name: str) -> str:
             "mlp.gate_proj.weight": "ffn_gate.weight",
             "mlp.up_proj.weight": "ffn_up.weight",
             "mlp.down_proj.weight": "ffn_down.weight",
-            "attn_conv.base_kernel": "attn_conv.base_kernel",
-            "attn_conv.kernel_projection.weight": "attn_conv.kernel_projection.weight",
-            "mlp_conv.base_kernel": "mlp_conv.base_kernel",
-            "mlp_conv.kernel_projection.weight": "mlp_conv.kernel_projection.weight",
+            "attn_conv.base_kernel": "attn_conv_base",
+            "attn_conv.kernel_projection.weight": "attn_conv_proj.weight",
+            "mlp_conv.base_kernel": "ffn_conv_base",
+            "mlp_conv.kernel_projection.weight": "ffn_conv_proj.weight",
         }
         if suf in m:
             return f"blk.{l}.{m[suf]}"

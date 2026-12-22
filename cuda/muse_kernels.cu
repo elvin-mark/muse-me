@@ -2375,7 +2375,10 @@ __global__ void kernel_dflash_grouped_conv(
     int block_size,
     int hidden_size,
     int group_size,
-    int kernel_size
+    int kernel_size,
+    int base_per_channel,
+    int delta_offset,
+    int delta_stride
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = block_size * hidden_size;
@@ -2384,14 +2387,15 @@ __global__ void kernel_dflash_grouped_conv(
     int t = idx / hidden_size;
     int c = idx - t * hidden_size;
     int g = c / group_size;
-    int num_groups = hidden_size / group_size;
-    const float *d_row = delta + static_cast<size_t>(t) * (num_groups * kernel_size) + g * kernel_size;
-    const float *b_row = base_kernel + static_cast<size_t>(g) * kernel_size;
+    const float *d_row = delta + static_cast<size_t>(t) * delta_stride + delta_offset + g * kernel_size;
 
     float sum = 0.0f;
     for (int j = 0; j < kernel_size; ++j) {
         if (t >= j) {
-            float coeff = b_row[j] + d_row[j];
+            float b = base_per_channel
+                ? base_kernel[static_cast<size_t>(j) * hidden_size + c]
+                : base_kernel[static_cast<size_t>(g) * kernel_size + j];
+            float coeff = b + d_row[j];
             sum = fmaf(coeff, x[static_cast<size_t>(t - j) * hidden_size + c], sum);
         }
     }
@@ -2438,7 +2442,10 @@ int muse_cuda_dflash_grouped_conv(
     int block_size,
     int hidden_size,
     int group_size,
-    int kernel_size
+    int kernel_size,
+    int base_per_channel,
+    int delta_offset,
+    int delta_stride
 ) {
     int total = block_size * hidden_size;
     if (total <= 0 || group_size <= 0 || kernel_size <= 0) {
@@ -2447,7 +2454,8 @@ int muse_cuda_dflash_grouped_conv(
     int blocks = (total + 255) / 256;
     kernel_dflash_grouped_conv<<<blocks, 256, 0, g_stream>>>(
         d_out, d_x, d_base_kernel, d_delta,
-        block_size, hidden_size, group_size, kernel_size
+        block_size, hidden_size, group_size, kernel_size,
+        base_per_channel, delta_offset, delta_stride
     );
     return 0;
 }

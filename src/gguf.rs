@@ -314,19 +314,22 @@ pub fn map_gguf_tensor_name(name: &str) -> Option<String> {
         "output_norm.weight" => return Some("norm.weight".into()),
         "output.weight" => return Some("lm_head.weight".into()),
         "dflash.fc.weight" | "fc.weight" => return Some("fc.weight".into()),
-        "dflash.hidden_norm.weight" | "hidden_norm.weight" => {
+        "dflash.hidden_norm.weight" | "hidden_norm.weight" | "enc.output_norm.weight" => {
             return Some("hidden_norm.weight".into())
         }
         "dflash.candidate_selector.hidden_projection.weight"
-        | "candidate_selector.hidden_projection.weight" => {
+        | "candidate_selector.hidden_projection.weight"
+        | "selector_hidden.weight" => {
             return Some("candidate_selector.hidden_projection.weight".into())
         }
         "dflash.candidate_selector.predecessor_codebook"
-        | "candidate_selector.predecessor_codebook" => {
+        | "candidate_selector.predecessor_codebook"
+        | "selector_predecessor.weight" => {
             return Some("candidate_selector.predecessor_codebook".into())
         }
         "dflash.candidate_selector.successor_codebook"
-        | "candidate_selector.successor_codebook" => {
+        | "candidate_selector.successor_codebook"
+        | "selector_successor.weight" => {
             return Some("candidate_selector.successor_codebook".into())
         }
         "v.patch_embd.weight" => {
@@ -368,14 +371,14 @@ pub fn map_gguf_tensor_name(name: &str) -> Option<String> {
                 "ffn_up.weight" => "mlp.up_proj.weight",
                 "ffn_down.weight" => "mlp.down_proj.weight",
                 "post_ffw_norm.weight" => "post_feedforward_layernorm.weight",
-                "attn_conv.base_kernel" => "attn_conv.base_kernel",
+                "attn_conv.base_kernel" | "attn_conv_base" => "attn_conv.base_kernel",
                 "attn_conv.kernel_projection.weight" | "attn_conv_proj.weight" => {
                     "attn_conv.kernel_projection.weight"
                 }
-                "mlp_conv.base_kernel" => "mlp_conv.base_kernel",
-                "mlp_conv.kernel_projection.weight" | "mlp_conv_proj.weight" => {
-                    "mlp_conv.kernel_projection.weight"
-                }
+                "mlp_conv.base_kernel" | "ffn_conv_base" => "mlp_conv.base_kernel",
+                "mlp_conv.kernel_projection.weight"
+                | "mlp_conv_proj.weight"
+                | "ffn_conv_proj.weight" => "mlp_conv.kernel_projection.weight",
                 _ => return None,
             };
             return Some(format!("layers.{layer_s}.{mapped}"));

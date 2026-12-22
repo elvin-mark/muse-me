@@ -247,6 +247,9 @@ mod ffi {
             hidden_size: i32,
             group_size: i32,
             kernel_size: i32,
+            base_per_channel: i32,
+            delta_offset: i32,
+            delta_stride: i32,
         ) -> i32;
     }
 }
@@ -791,6 +794,10 @@ struct GpuDecoderPlan {
 pub struct DFlashConvUploadSpec<'a> {
     pub base_kernel: &'a [f32],
     pub kernel_proj: TensorView<'a>,
+    /// True when `kernel_proj` produces `[2 * G * K]` (pre-sublayer + post-sublayer).
+    pub is_pre_post: bool,
+    /// True when `base_kernel` is per-channel (`[2, K, H]` or `[K, H]`) instead of per-group (`[G, K]`).
+    pub base_per_channel: bool,
 }
 
 /// Borrowed host views of one DFlash-2 draft layer for GPU pre-upload.
@@ -856,6 +863,8 @@ impl GpuDFlashKvCache {
 struct GpuDFlashConv {
     base_kernel: CudaBuf,
     kernel_proj: GpuWeight,
+    is_pre_post: bool,
+    base_per_channel: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -928,7 +937,7 @@ impl GpuDFlashScratch {
         let inter = cfg.intermediate_size;
         let fc_in = cfg.target_layer_ids.len() * h;
         let n_groups = (h / cfg.conv_group_size.max(1)).max(1);
-        let conv_delta_dim = n_groups * cfg.conv_kernel_size.max(1);
+        let conv_delta_dim = 2 * n_groups * cfg.conv_kernel_size.max(1);
 
         if n_new_ctx > 0 {
             self.d_ctx_raw.ensure(n_new_ctx * fc_in * f32_b)?;
@@ -1727,6 +1736,8 @@ impl CudaBackend {
                 Some(c) => Ok(Some(GpuDFlashConv {
                     base_kernel: CudaBuf::from_f32(c.base_kernel)?,
                     kernel_proj: GpuWeight::upload(&c.kernel_proj)?,
+                    is_pre_post: c.is_pre_post,
+                    base_per_channel: c.base_per_channel,
                 })),
                 None => Ok(None),
             }
@@ -1951,10 +1962,44 @@ impl CudaBackend {
                     1,
                     1.0,
                 );
+                // 1b. Optional DFlash-2 pre-attention grouped local conv
+                let attn_in_ptr = if let Some(ref conv) = gl.attn_conv {
+                    if conv.is_pre_post {
+                        let stride = 2 * conv_delta_dim;
+                        ffi::muse_cuda_gemm(
+                            plan.scratch.d_conv_delta.as_f32_ptr(),
+                            plan.scratch.d_norm_x.as_f32_ptr(),
+                            conv.kernel_proj.buf.as_ptr(),
+                            conv.kernel_proj.dtype as u32,
+                            std::ptr::null(),
+                            block_size as i32,
+                            stride as i32,
+                            h as i32,
+                        );
+                        ffi::muse_cuda_dflash_grouped_conv(
+                            plan.scratch.d_conv_out.as_f32_ptr(),
+                            plan.scratch.d_norm_x.as_f32_ptr(),
+                            conv.base_kernel.as_f32_ptr(),
+                            plan.scratch.d_conv_delta.as_f32_ptr(),
+                            block_size as i32,
+                            h as i32,
+                            cfg.conv_group_size as i32,
+                            cfg.conv_kernel_size as i32,
+                            if conv.base_per_channel { 1 } else { 0 },
+                            0,
+                            stride as i32,
+                        );
+                        plan.scratch.d_conv_out.as_f32_ptr()
+                    } else {
+                        plan.scratch.d_norm_x.as_f32_ptr()
+                    }
+                } else {
+                    plan.scratch.d_norm_x.as_f32_ptr()
+                };
                 // 2. Q, K, V projections for current block
                 ffi::muse_cuda_gemm(
                     plan.scratch.d_q.as_f32_ptr(),
-                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    attn_in_ptr,
                     gl.wq.buf.as_ptr(),
                     gl.wq.dtype as u32,
                     std::ptr::null(),
@@ -1964,7 +2009,7 @@ impl CudaBackend {
                 );
                 ffi::muse_cuda_gemm(
                     plan.scratch.d_k.as_f32_ptr(),
-                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    attn_in_ptr,
                     gl.wk.buf.as_ptr(),
                     gl.wk.dtype as u32,
                     std::ptr::null(),
@@ -1974,7 +2019,7 @@ impl CudaBackend {
                 );
                 ffi::muse_cuda_gemm(
                     plan.scratch.d_v.as_f32_ptr(),
-                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    attn_in_ptr,
                     gl.wv.buf.as_ptr(),
                     gl.wv.dtype as u32,
                     std::ptr::null(),
@@ -2059,28 +2104,53 @@ impl CudaBackend {
                     h as i32,
                     q_dim as i32,
                 );
-                // 7. Optional DFlash-2 grouped local conv + residual add
+                // 7. Optional DFlash-2 post-attention grouped local conv + residual add
                 if let Some(ref conv) = gl.attn_conv {
-                    ffi::muse_cuda_gemm(
-                        plan.scratch.d_conv_delta.as_f32_ptr(),
-                        plan.scratch.d_proj_out.as_f32_ptr(),
-                        conv.kernel_proj.buf.as_ptr(),
-                        conv.kernel_proj.dtype as u32,
-                        std::ptr::null(),
-                        block_size as i32,
-                        conv_delta_dim as i32,
-                        h as i32,
-                    );
-                    ffi::muse_cuda_dflash_grouped_conv(
-                        plan.scratch.d_conv_out.as_f32_ptr(),
-                        plan.scratch.d_proj_out.as_f32_ptr(),
-                        conv.base_kernel.as_f32_ptr(),
-                        plan.scratch.d_conv_delta.as_f32_ptr(),
-                        block_size as i32,
-                        h as i32,
-                        cfg.conv_group_size as i32,
-                        cfg.conv_kernel_size as i32,
-                    );
+                    let bpc = if conv.base_per_channel { 1 } else { 0 };
+                    if conv.is_pre_post {
+                        let base_post_off = if conv.base_per_channel {
+                            cfg.conv_kernel_size * h
+                        } else {
+                            conv_delta_dim
+                        };
+                        ffi::muse_cuda_dflash_grouped_conv(
+                            plan.scratch.d_conv_out.as_f32_ptr(),
+                            plan.scratch.d_proj_out.as_f32_ptr(),
+                            conv.base_kernel.as_f32_ptr().add(base_post_off),
+                            plan.scratch.d_conv_delta.as_f32_ptr(),
+                            block_size as i32,
+                            h as i32,
+                            cfg.conv_group_size as i32,
+                            cfg.conv_kernel_size as i32,
+                            bpc,
+                            conv_delta_dim as i32,
+                            (2 * conv_delta_dim) as i32,
+                        );
+                    } else {
+                        ffi::muse_cuda_gemm(
+                            plan.scratch.d_conv_delta.as_f32_ptr(),
+                            plan.scratch.d_proj_out.as_f32_ptr(),
+                            conv.kernel_proj.buf.as_ptr(),
+                            conv.kernel_proj.dtype as u32,
+                            std::ptr::null(),
+                            block_size as i32,
+                            conv_delta_dim as i32,
+                            h as i32,
+                        );
+                        ffi::muse_cuda_dflash_grouped_conv(
+                            plan.scratch.d_conv_out.as_f32_ptr(),
+                            plan.scratch.d_proj_out.as_f32_ptr(),
+                            conv.base_kernel.as_f32_ptr(),
+                            plan.scratch.d_conv_delta.as_f32_ptr(),
+                            block_size as i32,
+                            h as i32,
+                            cfg.conv_group_size as i32,
+                            cfg.conv_kernel_size as i32,
+                            bpc,
+                            0,
+                            conv_delta_dim as i32,
+                        );
+                    }
                     ffi::muse_cuda_vec_add(
                         plan.scratch.d_x.as_f32_ptr(),
                         plan.scratch.d_conv_out.as_f32_ptr(),
@@ -2093,7 +2163,7 @@ impl CudaBackend {
                         (block_size * h) as i32,
                     );
                 }
-                // 8. Pre-MLP RMSNorm + SwiGLU MLP
+                // 8. Pre-MLP RMSNorm + optional pre-MLP conv + SwiGLU MLP
                 ffi::muse_cuda_rmsnorm(
                     plan.scratch.d_norm_x.as_f32_ptr(),
                     plan.scratch.d_x.as_f32_ptr(),
@@ -2104,9 +2174,42 @@ impl CudaBackend {
                     1,
                     1.0,
                 );
+                let mlp_in_ptr = if let Some(ref conv) = gl.mlp_conv {
+                    if conv.is_pre_post {
+                        let stride = 2 * conv_delta_dim;
+                        ffi::muse_cuda_gemm(
+                            plan.scratch.d_conv_delta.as_f32_ptr(),
+                            plan.scratch.d_norm_x.as_f32_ptr(),
+                            conv.kernel_proj.buf.as_ptr(),
+                            conv.kernel_proj.dtype as u32,
+                            std::ptr::null(),
+                            block_size as i32,
+                            stride as i32,
+                            h as i32,
+                        );
+                        ffi::muse_cuda_dflash_grouped_conv(
+                            plan.scratch.d_conv_out.as_f32_ptr(),
+                            plan.scratch.d_norm_x.as_f32_ptr(),
+                            conv.base_kernel.as_f32_ptr(),
+                            plan.scratch.d_conv_delta.as_f32_ptr(),
+                            block_size as i32,
+                            h as i32,
+                            cfg.conv_group_size as i32,
+                            cfg.conv_kernel_size as i32,
+                            if conv.base_per_channel { 1 } else { 0 },
+                            0,
+                            stride as i32,
+                        );
+                        plan.scratch.d_conv_out.as_f32_ptr()
+                    } else {
+                        plan.scratch.d_norm_x.as_f32_ptr()
+                    }
+                } else {
+                    plan.scratch.d_norm_x.as_f32_ptr()
+                };
                 ffi::muse_cuda_gemm(
                     plan.scratch.d_mlp_gate.as_f32_ptr(),
-                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    mlp_in_ptr,
                     gl.w_mg.buf.as_ptr(),
                     gl.w_mg.dtype as u32,
                     std::ptr::null(),
@@ -2116,7 +2219,7 @@ impl CudaBackend {
                 );
                 ffi::muse_cuda_gemm(
                     plan.scratch.d_mlp_up.as_f32_ptr(),
-                    plan.scratch.d_norm_x.as_f32_ptr(),
+                    mlp_in_ptr,
                     gl.w_mu.buf.as_ptr(),
                     gl.w_mu.dtype as u32,
                     std::ptr::null(),
@@ -2139,28 +2242,53 @@ impl CudaBackend {
                     h as i32,
                     inter as i32,
                 );
-                // 9. Optional DFlash-2 MLP grouped local conv + residual add
+                // 9. Optional DFlash-2 post-MLP grouped local conv + residual add
                 if let Some(ref conv) = gl.mlp_conv {
-                    ffi::muse_cuda_gemm(
-                        plan.scratch.d_conv_delta.as_f32_ptr(),
-                        plan.scratch.d_mlp_down.as_f32_ptr(),
-                        conv.kernel_proj.buf.as_ptr(),
-                        conv.kernel_proj.dtype as u32,
-                        std::ptr::null(),
-                        block_size as i32,
-                        conv_delta_dim as i32,
-                        h as i32,
-                    );
-                    ffi::muse_cuda_dflash_grouped_conv(
-                        plan.scratch.d_conv_out.as_f32_ptr(),
-                        plan.scratch.d_mlp_down.as_f32_ptr(),
-                        conv.base_kernel.as_f32_ptr(),
-                        plan.scratch.d_conv_delta.as_f32_ptr(),
-                        block_size as i32,
-                        h as i32,
-                        cfg.conv_group_size as i32,
-                        cfg.conv_kernel_size as i32,
-                    );
+                    let bpc = if conv.base_per_channel { 1 } else { 0 };
+                    if conv.is_pre_post {
+                        let base_post_off = if conv.base_per_channel {
+                            cfg.conv_kernel_size * h
+                        } else {
+                            conv_delta_dim
+                        };
+                        ffi::muse_cuda_dflash_grouped_conv(
+                            plan.scratch.d_conv_out.as_f32_ptr(),
+                            plan.scratch.d_mlp_down.as_f32_ptr(),
+                            conv.base_kernel.as_f32_ptr().add(base_post_off),
+                            plan.scratch.d_conv_delta.as_f32_ptr(),
+                            block_size as i32,
+                            h as i32,
+                            cfg.conv_group_size as i32,
+                            cfg.conv_kernel_size as i32,
+                            bpc,
+                            conv_delta_dim as i32,
+                            (2 * conv_delta_dim) as i32,
+                        );
+                    } else {
+                        ffi::muse_cuda_gemm(
+                            plan.scratch.d_conv_delta.as_f32_ptr(),
+                            plan.scratch.d_mlp_down.as_f32_ptr(),
+                            conv.kernel_proj.buf.as_ptr(),
+                            conv.kernel_proj.dtype as u32,
+                            std::ptr::null(),
+                            block_size as i32,
+                            conv_delta_dim as i32,
+                            h as i32,
+                        );
+                        ffi::muse_cuda_dflash_grouped_conv(
+                            plan.scratch.d_conv_out.as_f32_ptr(),
+                            plan.scratch.d_mlp_down.as_f32_ptr(),
+                            conv.base_kernel.as_f32_ptr(),
+                            plan.scratch.d_conv_delta.as_f32_ptr(),
+                            block_size as i32,
+                            h as i32,
+                            cfg.conv_group_size as i32,
+                            cfg.conv_kernel_size as i32,
+                            bpc,
+                            0,
+                            conv_delta_dim as i32,
+                        );
+                    }
                     ffi::muse_cuda_vec_add(
                         plan.scratch.d_x.as_f32_ptr(),
                         plan.scratch.d_conv_out.as_f32_ptr(),
