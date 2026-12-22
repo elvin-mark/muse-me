@@ -1689,7 +1689,12 @@ impl CudaBackend {
         lm_head: TensorView<'_>,
     ) -> Result<bool> {
         let mut st = self.state.lock().expect("CUDA state mutex poisoned");
-        let (free_bytes, _total_bytes) = Self::mem_info().unwrap_or((0, 0));
+        let mut free_bytes = 0usize;
+        let mut total_bytes = 0usize;
+        let rc = unsafe { ffi::muse_cuda_mem_info(&mut free_bytes, &mut total_bytes) };
+        if rc != 0 {
+            return Err(Error::Cuda("cudaMemGetInfo failed".into()));
+        }
         let reserve = 256 * 1024 * 1024usize;
         let needed: usize = fc.data.len()
             + std::mem::size_of_val(hidden_norm)
@@ -1721,7 +1726,7 @@ impl CudaBackend {
             match opt {
                 Some(c) => Ok(Some(GpuDFlashConv {
                     base_kernel: CudaBuf::from_f32(c.base_kernel)?,
-                    kernel_proj: GpuWeight::upload(c.kernel_proj)?,
+                    kernel_proj: GpuWeight::upload(&c.kernel_proj)?,
                 })),
                 None => Ok(None),
             }
@@ -1742,24 +1747,24 @@ impl CudaBackend {
                 post_attn_ln: CudaBuf::from_f32(spec.post_attn_ln)?,
                 q_norm,
                 k_norm,
-                wq: GpuWeight::upload(spec.wq)?,
-                wk: GpuWeight::upload(spec.wk)?,
-                wv: GpuWeight::upload(spec.wv)?,
-                wo: GpuWeight::upload(spec.wo)?,
-                w_mg: GpuWeight::upload(spec.w_mg)?,
-                w_mu: GpuWeight::upload(spec.w_mu)?,
-                w_md: GpuWeight::upload(spec.w_md)?,
+                wq: GpuWeight::upload(&spec.wq)?,
+                wk: GpuWeight::upload(&spec.wk)?,
+                wv: GpuWeight::upload(&spec.wv)?,
+                wo: GpuWeight::upload(&spec.wo)?,
+                w_mg: GpuWeight::upload(&spec.w_mg)?,
+                w_mu: GpuWeight::upload(&spec.w_mu)?,
+                w_md: GpuWeight::upload(&spec.w_md)?,
                 attn_conv: upload_conv(&spec.attn_conv)?,
                 mlp_conv: upload_conv(&spec.mlp_conv)?,
             });
         }
 
         st.dflash = Some(GpuDFlashPlan {
-            fc: GpuWeight::upload(fc)?,
+            fc: GpuWeight::upload(&fc)?,
             hidden_norm: CudaBuf::from_f32(hidden_norm)?,
             layers: gpu_layers,
             final_norm: CudaBuf::from_f32(final_norm)?,
-            lm_head: GpuWeight::upload(lm_head)?,
+            lm_head: GpuWeight::upload(&lm_head)?,
             scratch: GpuDFlashScratch::new()?,
         });
         Ok(true)
