@@ -14,7 +14,7 @@ use crate::model::MuseGlimmerModel;
 use crate::muse_format::quantize_model_dir;
 use crate::server;
 use crate::tensor::DType;
-use crate::tokenizer::format_chat_template;
+use crate::tokenizer::{format_chat_template_with_options, format_system_block, ReasoningEffort};
 
 /// Entry point for CLI argument dispatch.
 pub fn run_cli(args: &[String]) -> Result<()> {
@@ -60,6 +60,7 @@ fn print_usage() {
            --image <PATH>         Optional PPM/BMP image for multimodal inference\n\
            --system <TEXT>        Optional system prompt (aliases: -s, --system-prompt)\n\
            --system-file <PATH>   Read system prompt from file (alias: --system-prompt-file)\n\
+           --reasoning-effort <L> Reasoning effort: low, medium, high, xhigh (default: xhigh)\n\
            --raw                  Do not wrap prompt in chat template"
     );
 }
@@ -118,6 +119,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
     let mut prompt = String::new();
     let mut system_prompt: Option<String> = None;
     let mut system_file: Option<PathBuf> = None;
+    let mut reasoning_effort = ReasoningEffort::default();
     let mut image_path: Option<PathBuf> = None;
     let mut device = Device::Cpu;
     let mut threads = 0usize;
@@ -146,6 +148,10 @@ fn cmd_run(args: &[String]) -> Result<()> {
             }
             "--system-file" | "--sysf" | "--system-prompt-file" => {
                 system_file = Some(PathBuf::from(next_arg(args, &mut i, "--system-file")?));
+            }
+            "--reasoning-effort" => {
+                reasoning_effort =
+                    ReasoningEffort::parse(next_arg(args, &mut i, "--reasoning-effort")?)?;
             }
             "--image" | "-i" => {
                 image_path = Some(PathBuf::from(next_arg(args, &mut i, "--image")?))
@@ -261,7 +267,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
                 "user".into(),
                 format!("<|image_start|><|patch|><|image_end|>{prompt}"),
             ));
-            format_chat_template(&msgs, true)
+            format_chat_template_with_options(&msgs, true, reasoning_effort)
         };
         let (pre_s, suf_s) = eff_prompt
             .split_once("<|patch|>")
@@ -298,7 +304,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
                 msgs.push(("system".into(), sys.clone()));
             }
             msgs.push(("user".into(), prompt));
-            format_chat_template(&msgs, true)
+            format_chat_template_with_options(&msgs, true, reasoning_effort)
         };
         let prompt_ids = tok.encode(&eff_prompt);
         prompt_token_count = prompt_ids.len();
@@ -363,6 +369,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
     let mut draft_tokens: Option<usize> = None;
     let mut system_prompt: Option<String> = None;
     let mut system_file: Option<PathBuf> = None;
+    let mut reasoning_effort = ReasoningEffort::default();
     let mut device = Device::Cpu;
     let mut threads = 0usize;
     let mut max_tokens = 256usize;
@@ -391,6 +398,10 @@ fn cmd_repl(args: &[String]) -> Result<()> {
             }
             "--system-file" | "--sysf" | "--system-prompt-file" => {
                 system_file = Some(PathBuf::from(next_arg(args, &mut i, "--system-file")?));
+            }
+            "--reasoning-effort" => {
+                reasoning_effort =
+                    ReasoningEffort::parse(next_arg(args, &mut i, "--reasoning-effort")?)?;
             }
             "--device" => device = parse_device(next_arg(args, &mut i, "--device")?)?,
             "--threads" => {
@@ -504,11 +515,10 @@ fn cmd_repl(args: &[String]) -> Result<()> {
 
         let turn_prefix = if first_turn {
             first_turn = false;
-            if let Some(ref sys) = system_prompt {
-                format!("<|begin_of_text|><|start|>system<|message|>{sys}<|eot|>")
-            } else {
-                "<|begin_of_text|>".to_string()
-            }
+            format!(
+                "<|begin_of_text|>{}",
+                format_system_block(system_prompt.as_deref(), reasoning_effort)
+            )
         } else {
             "<|eot|>".to_string()
         };
@@ -517,8 +527,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
             let (mm_embeds, mm_tokens) =
                 model.encode_image_rgb(&img.data, img.width, img.height)?;
             let pre_s = format!("{turn_prefix}<|start|>user<|message|><|image_start|>");
-            let suf_s =
-                format!("<|image_end|>{line}<|eot|><|start|>assistant to=user<|message|>");
+            let suf_s = format!("<|image_end|>{line}<|eot|><|start|>assistant");
             let pre_ids = tok.encode(&pre_s);
             let suf_ids = tok.encode(&suf_s);
             model.generate_multimodal(
@@ -537,9 +546,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
                 },
             )?;
         } else {
-            let turn_text = format!(
-                "{turn_prefix}<|start|>user<|message|>{line}<|eot|><|start|>assistant to=user<|message|>"
-            );
+            let turn_text = format!("{turn_prefix}<|start|>user<|message|>{line}<|eot|><|start|>assistant");
             let turn_ids = tok.encode(&turn_text);
             model.generate_from_tokens(
                 &mut session,
@@ -566,6 +573,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
     let mut draft_tokens: Option<usize> = None;
     let mut system_prompt: Option<String> = None;
     let mut system_file: Option<PathBuf> = None;
+    let mut reasoning_effort = ReasoningEffort::default();
     let mut host = "127.0.0.1".to_string();
     let mut port = 8080u16;
     let mut model_name = "Muse-Glimmer-1.5-30B".to_string();
@@ -592,6 +600,10 @@ fn cmd_serve(args: &[String]) -> Result<()> {
             }
             "--system-file" | "--sysf" | "--system-prompt-file" => {
                 system_file = Some(PathBuf::from(next_arg(args, &mut i, "--system-file")?));
+            }
+            "--reasoning-effort" => {
+                reasoning_effort =
+                    ReasoningEffort::parse(next_arg(args, &mut i, "--reasoning-effort")?)?;
             }
             "--host" => host = next_arg(args, &mut i, "--host")?.to_string(),
             "--port" => {
@@ -621,7 +633,7 @@ fn cmd_serve(args: &[String]) -> Result<()> {
         device,
         threads,
     )?);
-    server::serve(model, model_name, &host, port, system_prompt)
+    server::serve(model, model_name, &host, port, system_prompt, reasoning_effort)
 }
 
 fn cmd_quantize(args: &[String]) -> Result<()> {

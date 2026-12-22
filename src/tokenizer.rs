@@ -300,11 +300,104 @@ fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
     (enc, dec)
 }
 
-/// Format a chat conversation using Muse-Glimmer-1.5's native `<|start|>...<|message|>` template.
-pub fn format_chat_template(messages: &[(String, String)], add_generation_prompt: bool) -> String {
+/// Reasoning effort level for Muse-Glimmer-1.5's native chat template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    #[default]
+    XHigh,
+}
+
+impl ReasoningEffort {
+    pub fn strength(self) -> u32 {
+        match self {
+            Self::Low => 8,
+            Self::Medium => 32,
+            Self::High => 256,
+            Self::XHigh => 512,
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::XHigh),
+            other => Err(Error::InvalidArg(format!(
+                "unsupported --reasoning-effort '{other}' (expected low, medium, high, or xhigh)"
+            ))),
+        }
+    }
+}
+
+const MUSE_VALID_RECIPIENTS: &str = "\
+Use the appropriate recipient for each message:\n\n\
+- \"self\": private reasoning and tool planning.\n\
+- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
+- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
+# Valid recipients: \"self\", \"commentary\", \"user\".";
+
+/// Format Muse-Glimmer-1.5's native `<|start|>system<|message|>...<|eot|>` block,
+/// matching the model's official Jinja `tokenizer.chat_template`.
+pub fn format_system_block(
+    instructions: Option<&str>,
+    reasoning_effort: ReasoningEffort,
+) -> String {
+    let mut parts: Vec<String> = vec![
+        "You are an open source large language model trained by Meta Superintelligence Labs"
+            .to_string(),
+        "Knowledge cutoff: 2026-02-28.".to_string(),
+    ];
+
+    let normalized_instr = instructions
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.replace("Reasoning effort", "Reasoning strength")
+                .replace("Reasoning Effort", "Reasoning Strength")
+                .replace("reasoning effort", "reasoning strength")
+                .replace("REASONING EFFORT", "REASONING STRENGTH")
+        });
+
+    let has_custom_strength = normalized_instr
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("reasoning strength:"));
+
+    if let Some(instr) = normalized_instr {
+        parts.push(instr);
+    }
+    if !has_custom_strength {
+        parts.push(format!("Reasoning strength: {}.", reasoning_effort.strength()));
+    }
+    parts.push(MUSE_VALID_RECIPIENTS.to_string());
+
+    format!("<|start|>system<|message|>{}<|eot|>", parts.join("\n\n"))
+}
+
+/// Format a chat conversation using Muse-Glimmer-1.5's native `<|start|>...<|message|>` template
+/// with an explicit `ReasoningEffort`.
+pub fn format_chat_template_with_options(
+    messages: &[(String, String)],
+    add_generation_prompt: bool,
+    reasoning_effort: ReasoningEffort,
+) -> String {
     let mut out = String::from("<|begin_of_text|>");
-    for (role, content) in messages {
-        if role == "system" && content.is_empty() {
+    let (instructions, rest) = if let Some((role, content)) = messages.first() {
+        if role == "system" || role == "developer" {
+            (Some(content.as_str()), &messages[1..])
+        } else {
+            (None, messages)
+        }
+    } else {
+        (None, messages)
+    };
+
+    out.push_str(&format_system_block(instructions, reasoning_effort));
+
+    for (role, content) in rest {
+        if (role == "system" || role == "developer") && content.is_empty() {
             continue;
         }
         out.push_str("<|start|>");
@@ -318,9 +411,15 @@ pub fn format_chat_template(messages: &[(String, String)], add_generation_prompt
         out.push_str("<|eot|>");
     }
     if add_generation_prompt {
-        out.push_str("<|start|>assistant to=user<|message|>");
+        out.push_str("<|start|>assistant");
     }
     out
+}
+
+/// Format a chat conversation using Muse-Glimmer-1.5's native `<|start|>...<|message|>` template
+/// (default `ReasoningEffort::XHigh`).
+pub fn format_chat_template(messages: &[(String, String)], add_generation_prompt: bool) -> String {
+    format_chat_template_with_options(messages, add_generation_prompt, ReasoningEffort::XHigh)
 }
 
 #[cfg(test)]
@@ -345,10 +444,14 @@ mod tests {
         assert_eq!(tok.decode(&ids, true), "hi");
 
         let prompt = format_chat_template(&[("user".into(), "hello".into())], true);
-        assert!(prompt.starts_with("<|begin_of_text|><|start|>user<|message|>hello<|eot|>"));
-        assert!(prompt.ends_with("<|start|>assistant to=user<|message|>"));
+        assert!(prompt.starts_with(
+            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs"
+        ));
+        assert!(prompt.contains("Reasoning strength: 512."));
+        assert!(prompt.contains("# Valid recipients: \"self\", \"commentary\", \"user\".<|eot|>"));
+        assert!(prompt.ends_with("<|start|>user<|message|>hello<|eot|><|start|>assistant"));
 
-        let with_sys = format_chat_template(
+        let with_sys = format_chat_template_with_options(
             &[
                 ("system".into(), "You are concise.".into()),
                 ("user".into(), "hi".into()),
@@ -356,14 +459,15 @@ mod tests {
                 ("user".into(), "bye".into()),
             ],
             true,
+            ReasoningEffort::Low,
         );
-        assert_eq!(
-            with_sys,
-            "<|begin_of_text|><|start|>system<|message|>You are concise.<|eot|>\
-             <|start|>user<|message|>hi<|eot|>\
+        assert!(with_sys.contains("You are concise."));
+        assert!(with_sys.contains("Reasoning strength: 8."));
+        assert!(with_sys.ends_with(
+            "<|start|>user<|message|>hi<|eot|>\
              <|start|>assistant to=user<|message|>hello!<|eot|>\
              <|start|>user<|message|>bye<|eot|>\
-             <|start|>assistant to=user<|message|>"
-        );
+             <|start|>assistant"
+        ));
     }
 }

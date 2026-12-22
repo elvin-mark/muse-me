@@ -17,7 +17,7 @@ use crate::image::RgbImage;
 use crate::json::{json_quote, JsonValue};
 use crate::model::sampler::SamplingParams;
 use crate::model::MuseGlimmerModel;
-use crate::tokenizer::format_chat_template;
+use crate::tokenizer::{format_chat_template_with_options, ReasoningEffort};
 
 /// Start the blocking OpenAI-compatible HTTP server on `host:port`.
 pub fn serve(
@@ -26,6 +26,7 @@ pub fn serve(
     host: &str,
     port: u16,
     default_system_prompt: Option<String>,
+    default_reasoning_effort: ReasoningEffort,
 ) -> Result<()> {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)?;
@@ -41,9 +42,13 @@ pub fn serve(
         let name_ref = model_name.clone();
         let sys_ref = Arc::clone(&default_sys);
         thread::spawn(move || {
-            if let Err(e) =
-                handle_connection(stream, &model_ref, &name_ref, sys_ref.as_deref())
-            {
+            if let Err(e) = handle_connection(
+                stream,
+                &model_ref,
+                &name_ref,
+                sys_ref.as_deref(),
+                default_reasoning_effort,
+            ) {
                 eprintln!("[server] request error: {e}");
             }
         });
@@ -99,6 +104,7 @@ fn handle_connection(
     model: &MuseGlimmerModel,
     model_name: &str,
     default_system_prompt: Option<&str>,
+    default_reasoning_effort: ReasoningEffort,
 ) -> Result<()> {
     let Some(req) = read_http_request(&mut stream)? else {
         return Ok(());
@@ -136,6 +142,7 @@ fn handle_connection(
                 model_name,
                 &req.body,
                 default_system_prompt,
+                default_reasoning_effort,
             )?;
         }
         _ => {
@@ -231,6 +238,7 @@ fn handle_chat_completions(
     model_name: &str,
     body: &[u8],
     default_system_prompt: Option<&str>,
+    default_reasoning_effort: ReasoningEffort,
 ) -> Result<()> {
     let tok = match model.tokenizer.as_ref() {
         Some(t) => t,
@@ -301,13 +309,18 @@ fn handle_chat_completions(
         .unwrap_or(false);
     let params = parse_sampling_params(&json);
 
+    let reasoning_effort = match json.get("reasoning_effort").and_then(JsonValue::as_str) {
+        Some(s) => ReasoningEffort::parse(s).unwrap_or(default_reasoning_effort),
+        None => default_reasoning_effort,
+    };
+
     if let Some(sys) = default_system_prompt {
-        if !sys.is_empty() && !messages.iter().any(|(r, _)| r == "system") {
+        if !sys.is_empty() && !messages.iter().any(|(r, _)| r == "system" || r == "developer") {
             messages.insert(0, ("system".to_string(), sys.to_string()));
         }
     }
 
-    let formatted = format_chat_template(&messages, true);
+    let formatted = format_chat_template_with_options(&messages, true, reasoning_effort);
     let mut stop_tokens = Vec::new();
     if let Some(eot) = tok.token_to_id("<|eot|>") {
         stop_tokens.push(eot);

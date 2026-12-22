@@ -14,8 +14,9 @@ Options:
 - `--draft-model <PATH>`: Optional DFlash / DFlash-2 drafter (HF directory, `.muse` directory, or `.gguf` file)
 - `--draft-tokens <N>`: Optional number of draft tokens per speculative block (default: `block_size - 1`)
 - `--prompt, -p <TEXT>`: Input prompt
-- `--system, -s, --sys, --system-prompt <TEXT>`: Optional system prompt prepended as `<|start|>system<|message|>...<|eot|>`
-- `--system-file, --sysf, --system-prompt-file <PATH>`: Read the system prompt from a text file
+- `--system, -s, --sys, --system-prompt <TEXT>`: Optional system instructions inserted into Muse-Glimmer-1.5's native `<|start|>system<|message|>...<|eot|>` block
+- `--system-file, --sysf, --system-prompt-file <PATH>`: Read the system instructions from a text file
+- `--reasoning-effort <low|medium|high|xhigh>`: Muse-Glimmer-1.5 reasoning strength (`8`, `32`, `256`, `512`; default `xhigh`)
 - `--image, -i <PATH>`: Optional PPM (`P6`/`P3`) or 24/32-bit BMP image
 - `--device <cpu|cuda:N>`: Target device (default `cpu`)
 - `--threads <N>`: CPU thread count (`0` = auto)
