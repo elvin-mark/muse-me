@@ -8,7 +8,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,8 +16,85 @@ use crate::error::{Error, Result};
 use crate::image::RgbImage;
 use crate::json::{json_quote, JsonValue};
 use crate::model::sampler::SamplingParams;
-use crate::model::MuseGlimmerModel;
+use crate::model::{InferenceSession, MuseGlimmerModel};
 use crate::tokenizer::{format_chat_template_with_options, ReasoningEffort};
+
+struct PrefixCacheSlot {
+    tokens: Vec<u32>,
+    session: InferenceSession,
+}
+
+/// Thread-safe single-slot KV prefix cache for reusing system prompts and multi-turn chat KV
+/// across consecutive HTTP requests.
+struct PrefixCache {
+    slot: Mutex<Option<PrefixCacheSlot>>,
+}
+
+impl PrefixCache {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(None),
+        }
+    }
+
+    fn checkout(
+        &self,
+        model: &MuseGlimmerModel,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+    ) -> (InferenceSession, usize) {
+        let taken = self
+            .slot
+            .lock()
+            .expect("prefix cache mutex poisoned")
+            .take();
+        let Some(mut entry) = taken else {
+            return (model.new_session(prompt_ids.len() + max_tokens + 16), 0);
+        };
+
+        let lcp = entry
+            .tokens
+            .iter()
+            .zip(prompt_ids.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        let reuse_len = if lcp == entry.tokens.len() && lcp == prompt_ids.len() && lcp > 0 {
+            lcp
+        } else {
+            lcp.min(prompt_ids.len().saturating_sub(1))
+        };
+
+        let draft_feat_stride = model.drafter.as_ref().map_or(0, |d| {
+            d.config.target_layer_ids.len() * model.config.text.hidden_size
+        });
+
+        if reuse_len > 0
+            && entry.session.truncate_to(
+                reuse_len,
+                model.config.text.sliding_window,
+                draft_feat_stride,
+            )
+        {
+            return (entry.session, reuse_len);
+        }
+
+        entry.session.reset();
+        (entry.session, 0)
+    }
+
+    fn checkin(&self, session: InferenceSession, prompt_ids: &[u32], gen_tokens: &[u32]) {
+        let kv_pos = session.kv.current_pos();
+        let mut tokens = Vec::with_capacity(kv_pos);
+        tokens.extend_from_slice(prompt_ids);
+        tokens.extend_from_slice(gen_tokens);
+        tokens.truncate(kv_pos);
+        if tokens.len() == kv_pos && kv_pos > 0 {
+            *self.slot.lock().expect("prefix cache mutex poisoned") =
+                Some(PrefixCacheSlot { tokens, session });
+        }
+    }
+}
 
 /// Start the blocking OpenAI-compatible HTTP server on `host:port`.
 pub fn serve(
@@ -36,11 +113,13 @@ pub fn serve(
     );
 
     let default_sys = Arc::new(default_system_prompt);
+    let prefix_cache = Arc::new(PrefixCache::new());
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let model_ref = Arc::clone(&model);
         let name_ref = model_name.clone();
         let sys_ref = Arc::clone(&default_sys);
+        let cache_ref = Arc::clone(&prefix_cache);
         thread::spawn(move || {
             if let Err(e) = handle_connection(
                 stream,
@@ -48,6 +127,7 @@ pub fn serve(
                 &name_ref,
                 sys_ref.as_deref(),
                 default_reasoning_effort,
+                &cache_ref,
             ) {
                 eprintln!("[server] request error: {e}");
             }
@@ -105,6 +185,7 @@ fn handle_connection(
     model_name: &str,
     default_system_prompt: Option<&str>,
     default_reasoning_effort: ReasoningEffort,
+    prefix_cache: &PrefixCache,
 ) -> Result<()> {
     let Some(req) = read_http_request(&mut stream)? else {
         return Ok(());
@@ -116,7 +197,7 @@ fn handle_connection(
         }
         ("GET", "/health") => {
             let body = format!(
-                "{{\"status\":\"ok\",\"model\":{},\"backend\":{},\"vision\":{},\"drafter\":{}}}",
+                "{{\"status\":\"ok\",\"model\":{},\"backend\":{},\"vision\":{},\"drafter\":{},\"prefix_cache\":true}}",
                 json_quote(model_name),
                 json_quote(&model.backend.describe()),
                 model.vision.is_some(),
@@ -133,7 +214,7 @@ fn handle_connection(
             write_response(&mut stream, "200 OK", "application/json", &body)?;
         }
         ("POST", "/v1/completions") => {
-            handle_completions(&mut stream, model, model_name, &req.body)?;
+            handle_completions(&mut stream, model, model_name, &req.body, prefix_cache)?;
         }
         ("POST", "/v1/chat/completions") => {
             handle_chat_completions(
@@ -143,6 +224,7 @@ fn handle_connection(
                 &req.body,
                 default_system_prompt,
                 default_reasoning_effort,
+                prefix_cache,
             )?;
         }
         _ => {
@@ -158,6 +240,7 @@ fn handle_completions(
     model: &MuseGlimmerModel,
     model_name: &str,
     body: &[u8],
+    prefix_cache: &PrefixCache,
 ) -> Result<()> {
     let tok = match model.tokenizer.as_ref() {
         Some(t) => t,
@@ -185,22 +268,31 @@ fn handle_completions(
     let params = parse_sampling_params(&json);
 
     let prompt_tokens = tok.encode(prompt);
-    let mut session = model.new_session(prompt_tokens.len() + max_tokens + 16);
+    let (mut session, cached_tokens) = prefix_cache.checkout(model, &prompt_tokens, max_tokens);
     let id = format!("cmpl-{}", unix_ts());
     let created = unix_ts();
 
     if stream_mode {
         write_sse_headers(stream)?;
-        model.generate_from_tokens(&mut session, &prompt_tokens, max_tokens, &params, &[], |tid| {
-            let piece = tok.decode_token(tid);
-            let chunk = format!(
-                "data: {{\"id\":{},\"object\":\"text_completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":null}}]}}\n\n",
-                json_quote(&id),
-                json_quote(model_name),
-                json_quote(&piece)
-            );
-            stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
-        })?;
+        let gen = model.generate_from_tokens_with_prefix(
+            &mut session,
+            &prompt_tokens,
+            cached_tokens,
+            max_tokens,
+            &params,
+            &[],
+            |tid| {
+                let piece = tok.decode_token(tid);
+                let chunk = format!(
+                    "data: {{\"id\":{},\"object\":\"text_completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":null}}]}}\n\n",
+                    json_quote(&id),
+                    json_quote(model_name),
+                    json_quote(&piece)
+                );
+                stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+            },
+        )?;
+        prefix_cache.checkin(session, &prompt_tokens, &gen);
         let done = format!(
             "data: {{\"id\":{},\"object\":\"text_completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
             json_quote(&id),
@@ -209,17 +301,19 @@ fn handle_completions(
         stream.write_all(done.as_bytes())?;
         stream.flush()?;
     } else {
-        let gen = model.generate_from_tokens(
+        let gen = model.generate_from_tokens_with_prefix(
             &mut session,
             &prompt_tokens,
+            cached_tokens,
             max_tokens,
             &params,
             &[],
             |_| true,
         )?;
+        prefix_cache.checkin(session, &prompt_tokens, &gen);
         let text = tok.decode(&gen, true);
         let resp = format!(
-            "{{\"id\":{},\"object\":\"text_completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+            "{{\"id\":{},\"object\":\"text_completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"text\":{},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{cached_tokens}}}}}}}",
             json_quote(&id),
             json_quote(model_name),
             json_quote(&text),
@@ -239,6 +333,7 @@ fn handle_chat_completions(
     body: &[u8],
     default_system_prompt: Option<&str>,
     default_reasoning_effort: ReasoningEffort,
+    prefix_cache: &PrefixCache,
 ) -> Result<()> {
     let tok = match model.tokenizer.as_ref() {
         Some(t) => t,
@@ -329,7 +424,7 @@ fn handle_chat_completions(
     let id = format!("chatcmpl-{}", unix_ts());
     let created = unix_ts();
 
-    let (gen_tokens, prompt_len) = if let Some(img) = first_image {
+    let (gen_tokens, prompt_len, cached_tokens) = if let Some(img) = first_image {
         let (mm_embeds, mm_tokens) = model.encode_image_rgb(&img.data, img.width, img.height)?;
         let (pre_str, suf_str) = formatted
             .split_once("<|patch|>")
@@ -368,18 +463,19 @@ fn handle_chat_completions(
                 &stop_tokens,
                 |_| true,
             )?;
-            (gen, prompt_len)
+            (gen, prompt_len, 0)
         }
     } else {
         let prompt_ids = tok.encode(&formatted);
         let prompt_len = prompt_ids.len();
-        let mut session = model.new_session(prompt_len + max_tokens + 16);
+        let (mut session, cached_tokens) = prefix_cache.checkout(model, &prompt_ids, max_tokens);
 
         if stream_mode {
             write_sse_headers(stream)?;
-            model.generate_from_tokens(
+            let gen = model.generate_from_tokens_with_prefix(
                 &mut session,
                 &prompt_ids,
+                cached_tokens,
                 max_tokens,
                 &params,
                 &stop_tokens,
@@ -387,24 +483,27 @@ fn handle_chat_completions(
                     write_chat_sse_delta(stream, &id, created, model_name, &tok.decode_token(tid))
                 },
             )?;
+            prefix_cache.checkin(session, &prompt_ids, &gen);
             write_chat_sse_done(stream, &id, created, model_name)?;
             return Ok(());
         } else {
-            let gen = model.generate_from_tokens(
+            let gen = model.generate_from_tokens_with_prefix(
                 &mut session,
                 &prompt_ids,
+                cached_tokens,
                 max_tokens,
                 &params,
                 &stop_tokens,
                 |_| true,
             )?;
-            (gen, prompt_len)
+            prefix_cache.checkin(session, &prompt_ids, &gen);
+            (gen, prompt_len, cached_tokens)
         }
     };
 
     let content = tok.decode(&gen_tokens, true);
     let resp = format!(
-        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{cached_tokens}}}}}}}",
         json_quote(&id),
         json_quote(model_name),
         json_quote(&content),

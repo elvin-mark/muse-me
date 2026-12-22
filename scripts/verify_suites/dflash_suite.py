@@ -701,7 +701,11 @@ def run_dflash2_parity_suite():
                 except Exception:
                     time.sleep(0.1)
             assert health is not None, "muse-me serve failed to become healthy"
-            assert health["status"] == "ok" and health["drafter"] is True, f"unexpected /health: {health}"
+            assert (
+                health["status"] == "ok"
+                and health["drafter"] is True
+                and health["prefix_cache"] is True
+            ), f"unexpected /health: {health}"
             print(f"  [GET /health (dflash2)] ok ({health})")
 
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as r:
@@ -709,6 +713,7 @@ def run_dflash2_parity_suite():
                 assert models_resp["object"] == "list"
                 print(f"  [GET /v1/models (dflash2)] ok ({models_resp['data'][0]['id']})")
 
+            # Turn 1: cold prefill (cached_tokens == 0)
             req_chat = urllib.request.Request(
                 f"http://127.0.0.1:{port}/v1/chat/completions",
                 data=json.dumps({
@@ -723,7 +728,30 @@ def run_dflash2_parity_suite():
                 chat_resp = json.loads(r.read().decode())
                 assert chat_resp["object"] == "chat.completion"
                 assert len(chat_resp["choices"]) == 1
-                print(f"  [POST /v1/chat/completions (dflash2)] ok (usage={chat_resp['usage']})")
+                assert chat_resp["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+                turn1_reply = chat_resp["choices"][0]["message"]["content"]
+                print(f"  [POST /v1/chat/completions turn 1 (dflash2)] ok (usage={chat_resp['usage']})")
+
+            # Turn 2: extends Turn 1 -> must hit KV prefix cache (cached_tokens > 0)
+            req_chat2 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "Muse-Glimmer-1.5-30B",
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": turn1_reply},
+                        {"role": "user", "content": "ok"},
+                    ],
+                    "max_tokens": 4,
+                    "temperature": 0.0,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_chat2, timeout=10) as r:
+                chat_resp2 = json.loads(r.read().decode())
+                cached_t2 = chat_resp2["usage"]["prompt_tokens_details"]["cached_tokens"]
+                assert cached_t2 > 0, f"expected KV prefix cache hit on turn 2, got {chat_resp2['usage']}"
+                print(f"  [POST /v1/chat/completions turn 2 prefix-cache hit (dflash2)] ok (cached_tokens={cached_t2})")
 
             req_stream = urllib.request.Request(
                 f"http://127.0.0.1:{port}/v1/chat/completions",

@@ -85,6 +85,35 @@ impl InferenceSession {
         }
         self.spec_stats = SpecDecodeStats::default();
     }
+
+    /// Attempt a lossless truncation of this session's KV caches (target CPU/CUDA + optional DFlash)
+    /// to logical position `new_pos`. Returns `false` if sliding-window ring-buffer wrap-around
+    /// makes truncation unsafe (in which case the caller should call `reset()` and prefill from 0).
+    pub fn truncate_to(
+        &mut self,
+        new_pos: usize,
+        target_sw: usize,
+        draft_feat_stride: usize,
+    ) -> bool {
+        let cur = self.kv.current_pos();
+        if new_pos > cur {
+            return false;
+        }
+        if new_pos < cur {
+            let w = target_sw.max(1);
+            if cur > w && cur - new_pos > 1 {
+                return false;
+            }
+        }
+        if let Some(ref mut ds) = self.dflash {
+            if !ds.truncate_to(new_pos, draft_feat_stride) {
+                return false;
+            }
+        }
+        self.kv.set_current_pos(new_pos);
+        self.spec_stats = SpecDecodeStats::default();
+        true
+    }
 }
 
 impl MuseGlimmerModel {
@@ -362,6 +391,43 @@ impl MuseGlimmerModel {
         }
         let start_pos = session.kv.current_pos();
         self.prefill_tokens(session, prompt_tokens, start_pos)?;
+        self.run_decode_loop(session, max_new_tokens, params, stop_tokens, &mut on_token)
+    }
+
+    /// Autoregressive text generation from full `prompt_tokens` when positions `0..cached_prefix_len`
+    /// are already populated in `session.kv`. Only prefills `prompt_tokens[cached_prefix_len..]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_from_tokens_with_prefix<F>(
+        &self,
+        session: &mut InferenceSession,
+        prompt_tokens: &[u32],
+        cached_prefix_len: usize,
+        max_new_tokens: usize,
+        params: &SamplingParams,
+        stop_tokens: &[u32],
+        mut on_token: F,
+    ) -> Result<Vec<u32>>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if prompt_tokens.is_empty() {
+            return Err(Error::Model("prompt_tokens cannot be empty".into()));
+        }
+        if cached_prefix_len > prompt_tokens.len() || session.kv.current_pos() != cached_prefix_len
+        {
+            return Err(Error::Model(format!(
+                "invalid cached_prefix_len {cached_prefix_len} (prompt_len={}, kv_pos={})",
+                prompt_tokens.len(),
+                session.kv.current_pos()
+            )));
+        }
+        if cached_prefix_len < prompt_tokens.len() {
+            self.prefill_tokens(
+                session,
+                &prompt_tokens[cached_prefix_len..],
+                cached_prefix_len,
+            )?;
+        }
         self.run_decode_loop(session, max_new_tokens, params, stop_tokens, &mut on_token)
     }
 

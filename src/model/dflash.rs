@@ -410,6 +410,38 @@ impl DFlashSession {
         self.pending_ctx.extend_from_slice(features);
         self.pending_ctx_len += n_tokens;
     }
+
+    /// Truncate the drafter's cached context KV and pending features to `new_pos`.
+    /// Returns `false` if sliding-window wrap-around prevents a lossless truncation.
+    pub fn truncate_to(&mut self, new_pos: usize, feat_stride: usize) -> bool {
+        if self.pending_ctx_len > 0 {
+            if new_pos <= self.pending_ctx_start_pos {
+                self.pending_ctx.clear();
+                self.pending_ctx_len = 0;
+                self.pending_ctx_start_pos = 0;
+            } else if new_pos < self.pending_ctx_start_pos + self.pending_ctx_len {
+                let keep = new_pos - self.pending_ctx_start_pos;
+                self.pending_ctx.truncate(keep * feat_stride);
+                self.pending_ctx_len = keep;
+            }
+        }
+        if new_pos < self.kv.ctx_len {
+            let w = self.kv.sliding_window.max(1);
+            if self.kv.ctx_len > w && self.kv.ctx_len - new_pos > 1 {
+                return false;
+            }
+            self.kv.ctx_len = new_pos;
+            if let Some(ref mut gkv) = self.gpu_kv {
+                gkv.truncate_to(new_pos);
+            }
+        }
+        let total = if self.pending_ctx_len > 0 {
+            self.pending_ctx_start_pos + self.pending_ctx_len
+        } else {
+            self.kv.ctx_len
+        };
+        total == new_pos
+    }
 }
 
 /// Loaded DFlash / DFlash-2 draft model ready to pair with `MuseGlimmerModel`.

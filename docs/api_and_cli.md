@@ -62,10 +62,10 @@ When `--system` or `--system-file` is configured, `/v1/chat/completions` prepend
 
 #### Endpoints
 
-- **`GET /health`** — Returns server status, active backend, vision availability, and drafter availability.
+- **`GET /health`** — Returns server status, active backend, vision availability, drafter availability, and `"prefix_cache": true`.
 - **`GET /v1/models`** — Returns OpenAI model list JSON.
-- **`POST /v1/completions`** — Legacy text completions (`prompt`, `max_tokens`, `temperature`, `top_p`, `stream`).
-- **`POST /v1/chat/completions`** — Chat completions (`messages`, `max_tokens`, `temperature`, `top_p`, `stream`).
+- **`POST /v1/completions`** — Legacy text completions (`prompt`, `max_tokens`, `temperature`, `top_p`, `stream`), with KV prefix caching (`usage.prompt_tokens_details.cached_tokens`).
+- **`POST /v1/chat/completions`** — Chat completions (`messages`, `max_tokens`, `temperature`, `top_p`, `reasoning_effort`, `stream`), with automatic KV prefix caching across multi-turn conversations and shared system prompts (`usage.prompt_tokens_details.cached_tokens`).
   - Supports both plain string `content` and multimodal content arrays:
     ```json
     {

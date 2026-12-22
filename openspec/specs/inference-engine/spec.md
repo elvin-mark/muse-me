@@ -91,3 +91,18 @@ The drafter implementation MUST support multi-layer target hidden-state tapping 
 #### Scenario: DFlash-2 cross-validation and lossless speculative parity across all formats
 - **WHEN** `scripts/cross_verify.py` evaluates a synthetic `DFlash2DraftModel` exported to HF `F32`, HF `BF16`, `.muse` `Q8_0`/`Q4_0`, and standalone `.gguf` v3 `Q8_0`/`Q4_0`
 - **THEN** the draft-block logits match the PyTorch `DFlash2DraftModel` reference (`max_abs_err < 1e-4` for F32, `cos_sim > 0.998` across all quantized formats), `CandidateSelector` selects identical drafted token IDs, and speculative greedy decoding produces 100% token-for-token identical output to standard non-speculative target decoding (including across sliding-window wraparound boundaries).
+
+### Requirement: Server KV Prefix Caching
+The HTTP inference server (`muse-me serve`) SHALL maintain a thread-safe KV prefix cache across text-only `/v1/chat/completions` and `/v1/completions` requests so that shared system prompts and multi-turn conversation histories are not re-prefilled from token 0.
+
+#### Scenario: Multi-turn chat reuses cached KV prefix
+- **WHEN** a client sends turn 1 to `/v1/chat/completions` and then sends turn 2 whose tokenized prompt extends turn 1's cached token sequence
+- **THEN** the server SHALL reuse the cached `InferenceSession` KV cache (on CPU or CUDA, including DFlash-2 drafter context KV when enabled), prefill only the newly appended suffix tokens, report `usage.prompt_tokens_details.cached_tokens > 0`, and produce greedy output identical to a cold prefill from token 0.
+
+#### Scenario: Sliding-window safety on prefix divergence
+- **WHEN** an incoming request diverges from the cached token sequence at position `reuse_len < cached_len`
+- **THEN** the server SHALL truncate the cached KV state to `reuse_len` only if all sliding-window layers still retain `[reuse_len.saturating_sub(W - 1) .. reuse_len)` without ring-buffer overwrite (`cached_len <= W || cached_len - reuse_len <= 1`); otherwise it SHALL reset the session and prefill from position 0.
+
+#### Scenario: Health and usage reporting
+- **WHEN** a client queries `GET /health` or invokes `/v1/chat/completions` / `/v1/completions`
+- **THEN** `GET /health` SHALL include `"prefix_cache": true`, and non-streaming usage payloads SHALL include `"prompt_tokens_details":{"cached_tokens":N}`.

@@ -857,6 +857,17 @@ impl GpuDFlashKvCache {
             self.ctx_len = 0;
         }
     }
+
+    pub fn truncate_to(&mut self, new_ctx_len: usize) {
+        #[cfg(feature = "cuda")]
+        {
+            self.ctx_len = self.ctx_len.min(new_ctx_len);
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = new_ctx_len;
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
