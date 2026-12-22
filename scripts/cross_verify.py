@@ -2338,6 +2338,8 @@ def run_dflash2_parity_suite():
                 "--device", DEVICE,
                 "--model", str(target_dir),
                 "--draft-model", str(draft_gguf_q8),
+                "--system", "You are concise.",
+                "--reasoning-effort", "low",
                 "--prompt", "hello",
                 "--max-tokens", "8",
             ],
@@ -2346,6 +2348,91 @@ def run_dflash2_parity_suite():
             check=True,
         )
         print(f"  [cli run + dflash2 gguf ({DEVICE})] succeeded (stderr tail: {cli_res.stderr.strip().splitlines()[-1]})")
+
+        # Smoke test HTTP server (`muse-me serve`) with DFlash-2 drafter + --system + --reasoning-effort
+        port = 18943
+        srv = subprocess.Popen(
+            [
+                str(BIN), "serve",
+                "--device", DEVICE,
+                "--model", str(target_dir),
+                "--draft-model", str(draft_gguf_q8),
+                "--system", "You are concise.",
+                "--reasoning-effort", "low",
+                "--host", "127.0.0.1",
+                "--port", str(port),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            health = None
+            for _ in range(40):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+                        if r.status == 200:
+                            health = json.loads(r.read().decode())
+                            break
+                except Exception:
+                    time.sleep(0.1)
+            assert health is not None, "muse-me serve failed to become healthy"
+            assert health["status"] == "ok" and health["drafter"] is True, f"unexpected /health: {health}"
+            print(f"  [GET /health (dflash2)] ok ({health})")
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as r:
+                models_resp = json.loads(r.read().decode())
+                assert models_resp["object"] == "list"
+                print(f"  [GET /v1/models (dflash2)] ok ({models_resp['data'][0]['id']})")
+
+            req_chat = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "Muse-Glimmer-1.5-30B",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 6,
+                    "temperature": 0.0,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_chat, timeout=10) as r:
+                chat_resp = json.loads(r.read().decode())
+                assert chat_resp["object"] == "chat.completion"
+                assert len(chat_resp["choices"]) == 1
+                print(f"  [POST /v1/chat/completions (dflash2)] ok (usage={chat_resp['usage']})")
+
+            req_stream = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "Muse-Glimmer-1.5-30B",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": "high",
+                    "max_tokens": 4,
+                    "stream": True,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_stream, timeout=10) as r:
+                sse = r.read().decode()
+                assert "chat.completion.chunk" in sse and "data: [DONE]" in sse
+                print("  [POST /v1/chat/completions stream=true (dflash2)] ok (SSE received [DONE])")
+
+            req_comp = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/completions",
+                data=json.dumps({
+                    "model": "Muse-Glimmer-1.5-30B",
+                    "prompt": "hello",
+                    "max_tokens": 4,
+                    "temperature": 0.0,
+                }).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_comp, timeout=10) as r:
+                comp_resp = json.loads(r.read().decode())
+                assert comp_resp["object"] == "text_completion"
+                print(f"  [POST /v1/completions (dflash2)] ok (usage={comp_resp['usage']})")
+        finally:
+            srv.terminate()
+            srv.wait(timeout=5)
 
 
 def main():
