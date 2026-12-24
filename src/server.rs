@@ -17,7 +17,11 @@ use crate::image::RgbImage;
 use crate::json::{json_quote, JsonValue};
 use crate::model::sampler::SamplingParams;
 use crate::model::{InferenceSession, MuseGlimmerModel};
-use crate::tokenizer::{format_chat_template_with_options, ReasoningEffort};
+use crate::protocol::{
+    parse_assistant_output, ChannelEvent, ChannelStreamParser, ChatMessage, ToolCall, ToolChoice,
+    ToolDefinition,
+};
+use crate::tokenizer::{format_chat_messages, ReasoningEffort};
 
 struct PrefixCacheSlot {
     tokens: Vec<u32>,
@@ -354,7 +358,7 @@ fn handle_chat_completions(
         return Ok(());
     };
 
-    let mut messages: Vec<(String, String)> = Vec::new();
+    let mut messages: Vec<ChatMessage> = Vec::new();
     let mut first_image: Option<RgbImage> = None;
 
     for m in msg_arr {
@@ -391,11 +395,27 @@ fn handle_chat_completions(
                 }
             }
         }
-        messages.push((role, text_buf));
+        let tool_calls = parse_incoming_tool_calls(m);
+        let tool_call_id = m
+            .get("tool_call_id")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        let name = m.get("name").and_then(JsonValue::as_str).map(str::to_string);
+        messages.push(ChatMessage {
+            role,
+            content: text_buf,
+            tool_calls,
+            tool_call_id,
+            name,
+        });
     }
+
+    let tools = parse_tools(&json);
+    let tool_choice = parse_tool_choice(&json);
 
     let max_tokens = json
         .get("max_tokens")
+        .or_else(|| json.get("max_completion_tokens"))
         .and_then(JsonValue::as_usize)
         .unwrap_or(256);
     let stream_mode = json
@@ -410,12 +430,17 @@ fn handle_chat_completions(
     };
 
     if let Some(sys) = default_system_prompt {
-        if !sys.is_empty() && !messages.iter().any(|(r, _)| r == "system" || r == "developer") {
-            messages.insert(0, ("system".to_string(), sys.to_string()));
+        if !sys.is_empty()
+            && !messages
+                .iter()
+                .any(|m| m.role == "system" || m.role == "developer")
+        {
+            messages.insert(0, ChatMessage::simple("system", sys));
         }
     }
 
-    let formatted = format_chat_template_with_options(&messages, true, reasoning_effort);
+    let formatted = format_chat_messages(&messages, true, reasoning_effort, &tools, &tool_choice);
+    // Stop only on `<|eot|>` (End of Turn); never stop on `<|eom|>` (End of Message).
     let mut stop_tokens = Vec::new();
     if let Some(eot) = tok.token_to_id("<|eot|>") {
         stop_tokens.push(eot);
@@ -436,7 +461,9 @@ fn handle_chat_completions(
 
         if stream_mode {
             write_sse_headers(stream)?;
-            let _ = model.generate_multimodal(
+            let mut parser = ChannelStreamParser::new();
+            let mut tool_idx = 0usize;
+            let gen = model.generate_multimodal(
                 &mut session,
                 &pre_ids,
                 &mm_embeds,
@@ -446,10 +473,21 @@ fn handle_chat_completions(
                 &params,
                 &stop_tokens,
                 |tid| {
-                    write_chat_sse_delta(stream, &id, created, model_name, &tok.decode_token(tid))
+                    let piece = tok.decode_token(tid);
+                    emit_sse_events(
+                        stream,
+                        &id,
+                        created,
+                        model_name,
+                        &parser.push(&piece),
+                        &mut tool_idx,
+                    )
                 },
             )?;
-            write_chat_sse_done(stream, &id, created, model_name)?;
+            let tail = parser.finish();
+            let _ = emit_sse_events(stream, &id, created, model_name, &tail, &mut tool_idx);
+            let finish_reason = compute_finish_reason(tool_idx > 0, &gen, max_tokens, &stop_tokens);
+            write_chat_sse_done(stream, &id, created, model_name, finish_reason)?;
             return Ok(());
         } else {
             let gen = model.generate_multimodal(
@@ -472,6 +510,8 @@ fn handle_chat_completions(
 
         if stream_mode {
             write_sse_headers(stream)?;
+            let mut parser = ChannelStreamParser::new();
+            let mut tool_idx = 0usize;
             let gen = model.generate_from_tokens_with_prefix(
                 &mut session,
                 &prompt_ids,
@@ -480,11 +520,22 @@ fn handle_chat_completions(
                 &params,
                 &stop_tokens,
                 |tid| {
-                    write_chat_sse_delta(stream, &id, created, model_name, &tok.decode_token(tid))
+                    let piece = tok.decode_token(tid);
+                    emit_sse_events(
+                        stream,
+                        &id,
+                        created,
+                        model_name,
+                        &parser.push(&piece),
+                        &mut tool_idx,
+                    )
                 },
             )?;
             prefix_cache.checkin(session, &prompt_ids, &gen);
-            write_chat_sse_done(stream, &id, created, model_name)?;
+            let tail = parser.finish();
+            let _ = emit_sse_events(stream, &id, created, model_name, &tail, &mut tool_idx);
+            let finish_reason = compute_finish_reason(tool_idx > 0, &gen, max_tokens, &stop_tokens);
+            write_chat_sse_done(stream, &id, created, model_name, finish_reason)?;
             return Ok(());
         } else {
             let gen = model.generate_from_tokens_with_prefix(
@@ -501,18 +552,176 @@ fn handle_chat_completions(
         }
     };
 
-    let content = tok.decode(&gen_tokens, true);
+    // Keep special tokens (`skip_special = false`) so the channel parser sees `<|message|>` / `<|eom|>`.
+    let raw_output = tok.decode(&gen_tokens, false);
+    let parsed = parse_assistant_output(&raw_output);
+    let visible = parsed.visible_content();
+    let finish_reason = compute_finish_reason(
+        !parsed.tool_calls.is_empty(),
+        &gen_tokens,
+        max_tokens,
+        &stop_tokens,
+    );
+
+    let mut msg_json = String::from("{\"role\":\"assistant\",\"content\":");
+    if visible.is_empty() && !parsed.tool_calls.is_empty() {
+        msg_json.push_str("null");
+    } else {
+        msg_json.push_str(&json_quote(&visible));
+    }
+    if !parsed.reasoning_content.is_empty() {
+        msg_json.push_str(",\"reasoning_content\":");
+        msg_json.push_str(&json_quote(&parsed.reasoning_content));
+    }
+    if !parsed.tool_calls.is_empty() {
+        msg_json.push_str(",\"tool_calls\":[");
+        for (idx, tc) in parsed.tool_calls.iter().enumerate() {
+            if idx > 0 {
+                msg_json.push(',');
+            }
+            msg_json.push_str(&format_tool_call_json(tc));
+        }
+        msg_json.push(']');
+    }
+    msg_json.push('}');
+
     let resp = format!(
-        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{cached_tokens}}}}}}}",
+        "{{\"id\":{},\"object\":\"chat.completion\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"message\":{msg_json},\"finish_reason\":{}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{cached_tokens}}}}}}}",
         json_quote(&id),
         json_quote(model_name),
-        json_quote(&content),
+        json_quote(finish_reason),
         prompt_len,
         gen_tokens.len(),
         prompt_len + gen_tokens.len()
     );
     write_response(stream, "200 OK", "application/json", &resp)?;
     Ok(())
+}
+
+fn parse_incoming_tool_calls(msg: &JsonValue) -> Vec<ToolCall> {
+    let mut out = Vec::new();
+    let Some(arr) = msg.get("tool_calls").and_then(JsonValue::as_array) else {
+        return out;
+    };
+    for (idx, item) in arr.iter().enumerate() {
+        let id = item
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("call_{}", idx + 1));
+        let func = item.get("function").unwrap_or(item);
+        let Some(name) = func.get("name").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let arguments = match func.get("arguments") {
+            Some(JsonValue::String(s)) => s.clone(),
+            Some(other) => other.to_json_string(),
+            None => "{}".to_string(),
+        };
+        out.push(ToolCall {
+            id,
+            name: name.to_string(),
+            arguments,
+        });
+    }
+    out
+}
+
+fn parse_tools(json: &JsonValue) -> Vec<ToolDefinition> {
+    let mut out = Vec::new();
+    let Some(arr) = json.get("tools").and_then(JsonValue::as_array) else {
+        return out;
+    };
+    for item in arr {
+        let func = item.get("function").unwrap_or(item);
+        let Some(name) = func.get("name").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let description = func
+            .get("description")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string);
+        let parameters = func.get("parameters").cloned();
+        out.push(ToolDefinition {
+            name: name.to_string(),
+            description,
+            parameters,
+        });
+    }
+    out
+}
+
+fn parse_tool_choice(json: &JsonValue) -> ToolChoice {
+    match json.get("tool_choice") {
+        Some(JsonValue::String(s)) => match s.as_str() {
+            "none" => ToolChoice::None,
+            "required" => ToolChoice::Required,
+            _ => ToolChoice::Auto,
+        },
+        Some(obj @ JsonValue::Object(_)) => obj
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(JsonValue::as_str)
+            .or_else(|| obj.get("name").and_then(JsonValue::as_str))
+            .map(|n| ToolChoice::Named(n.to_string()))
+            .unwrap_or(ToolChoice::Auto),
+        _ => ToolChoice::Auto,
+    }
+}
+
+fn compute_finish_reason(
+    has_tool_calls: bool,
+    gen_tokens: &[u32],
+    max_tokens: usize,
+    stop_tokens: &[u32],
+) -> &'static str {
+    if has_tool_calls {
+        "tool_calls"
+    } else if gen_tokens.len() >= max_tokens
+        && !gen_tokens.last().is_some_and(|t| stop_tokens.contains(t))
+    {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
+fn format_tool_call_json(tc: &ToolCall) -> String {
+    format!(
+        "{{\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}",
+        json_quote(&tc.id),
+        json_quote(&tc.name),
+        json_quote(&tc.arguments)
+    )
+}
+
+fn emit_sse_events(
+    stream: &mut TcpStream,
+    id: &str,
+    created: u64,
+    model_name: &str,
+    events: &[ChannelEvent],
+    tool_idx: &mut usize,
+) -> bool {
+    for ev in events {
+        let ok = match ev {
+            ChannelEvent::Reasoning(s) => {
+                write_chat_sse_reasoning_delta(stream, id, created, model_name, s)
+            }
+            ChannelEvent::Commentary(s) | ChannelEvent::Content(s) => {
+                write_chat_sse_delta(stream, id, created, model_name, s)
+            }
+            ChannelEvent::ToolCall(tc) => {
+                let idx = *tool_idx;
+                *tool_idx += 1;
+                write_chat_sse_tool_call_delta(stream, id, created, model_name, idx, tc)
+            }
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn parse_sampling_params(json: &JsonValue) -> SamplingParams {
@@ -582,16 +791,53 @@ fn write_chat_sse_delta(
     stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
 }
 
+fn write_chat_sse_reasoning_delta(
+    stream: &mut TcpStream,
+    id: &str,
+    created: u64,
+    model_name: &str,
+    delta: &str,
+) -> bool {
+    let chunk = format!(
+        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
+        json_quote(id),
+        json_quote(model_name),
+        json_quote(delta)
+    );
+    stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+fn write_chat_sse_tool_call_delta(
+    stream: &mut TcpStream,
+    id: &str,
+    created: u64,
+    model_name: &str,
+    index: usize,
+    tc: &ToolCall,
+) -> bool {
+    let chunk = format!(
+        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}\n\n",
+        json_quote(id),
+        json_quote(model_name),
+        json_quote(&tc.id),
+        json_quote(&tc.name),
+        json_quote(&tc.arguments)
+    );
+    stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
 fn write_chat_sse_done(
     stream: &mut TcpStream,
     id: &str,
     created: u64,
     model_name: &str,
+    finish_reason: &str,
 ) -> Result<()> {
     let done = format!(
-        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n",
+        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}]}}\n\ndata: [DONE]\n\n",
         json_quote(id),
-        json_quote(model_name)
+        json_quote(model_name),
+        json_quote(finish_reason)
     );
     stream.write_all(done.as_bytes())?;
     stream.flush()?;
@@ -602,4 +848,49 @@ fn unix_ts() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_openai_tools_and_tool_choice() {
+        let req = JsonValue::parse(
+            r#"{
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get weather",
+                        "parameters": {"type": "object"}
+                    }
+                }],
+                "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+            }"#,
+        )
+        .unwrap();
+
+        let tools = parse_tools(&req);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "get_weather");
+        assert_eq!(tools[0].description.as_deref(), Some("Get weather"));
+        assert_eq!(
+            parse_tool_choice(&req),
+            ToolChoice::Named("get_weather".to_string())
+        );
+
+        let req_req = JsonValue::parse(r#"{"tool_choice":"required"}"#).unwrap();
+        assert_eq!(parse_tool_choice(&req_req), ToolChoice::Required);
+        let req_none = JsonValue::parse(r#"{"tool_choice":"none"}"#).unwrap();
+        assert_eq!(parse_tool_choice(&req_none), ToolChoice::None);
+    }
+
+    #[test]
+    fn computes_accurate_finish_reason() {
+        assert_eq!(compute_finish_reason(true, &[1, 2], 10, &[99]), "tool_calls");
+        assert_eq!(compute_finish_reason(false, &[1, 2, 3], 3, &[99]), "length");
+        assert_eq!(compute_finish_reason(false, &[1, 2, 99], 3, &[99]), "stop");
+        assert_eq!(compute_finish_reason(false, &[1, 2], 10, &[99]), "stop");
+    }
 }

@@ -12,6 +12,7 @@ use crate::kernels::Device;
 use crate::model::sampler::SamplingParams;
 use crate::model::MuseGlimmerModel;
 use crate::muse_format::quantize_model_dir;
+use crate::protocol::{ChannelEvent, ChannelStreamParser};
 use crate::server;
 use crate::tensor::DType;
 use crate::tokenizer::{format_chat_template_with_options, format_system_block, ReasoningEffort};
@@ -61,7 +62,8 @@ fn print_usage() {
            --system <TEXT>        Optional system prompt (aliases: -s, --system-prompt)\n\
            --system-file <PATH>   Read system prompt from file (alias: --system-prompt-file)\n\
            --reasoning-effort <L> Reasoning effort: low, medium, high, xhigh (default: xhigh)\n\
-           --raw                  Do not wrap prompt in chat template"
+           --hide-reasoning       Suppress `to=self` reasoning output in run/repl\n\
+           --raw                  Do not wrap prompt in chat template or parse channels"
     );
 }
 
@@ -111,6 +113,69 @@ fn resolve_system_prompt(
     }
 }
 
+/// Formats streaming Muse-Glimmer channel events cleanly for terminal output.
+struct CliChannelPrinter {
+    parser: ChannelStreamParser,
+    show_reasoning: bool,
+    in_reasoning: bool,
+}
+
+impl CliChannelPrinter {
+    fn new(show_reasoning: bool) -> Self {
+        Self {
+            parser: ChannelStreamParser::new(),
+            show_reasoning,
+            in_reasoning: false,
+        }
+    }
+
+    fn push(&mut self, piece: &str, out: &mut impl Write) {
+        for ev in self.parser.push(piece) {
+            self.write_event(ev, out);
+        }
+        let _ = out.flush();
+    }
+
+    fn finish(&mut self, out: &mut impl Write) {
+        for ev in self.parser.finish() {
+            self.write_event(ev, out);
+        }
+        if self.in_reasoning {
+            let _ = write!(out, "\n[/thinking]");
+            self.in_reasoning = false;
+        }
+        let _ = out.flush();
+    }
+
+    fn write_event(&mut self, ev: ChannelEvent, out: &mut impl Write) {
+        match ev {
+            ChannelEvent::Reasoning(s) => {
+                if self.show_reasoning {
+                    if !self.in_reasoning {
+                        let _ = writeln!(out, "[thinking]");
+                        self.in_reasoning = true;
+                    }
+                    let _ = write!(out, "{s}");
+                }
+            }
+            ChannelEvent::Commentary(s) | ChannelEvent::Content(s) => {
+                if self.in_reasoning {
+                    let _ = write!(out, "\n[/thinking]\n");
+                    self.in_reasoning = false;
+                }
+                let _ = write!(out, "{s}");
+            }
+            ChannelEvent::ToolCall(tc) => {
+                if self.in_reasoning {
+                    let _ = write!(out, "\n[/thinking]\n");
+                    self.in_reasoning = false;
+                }
+                let _ = writeln!(out, "[tool_call: {}({})]", tc.name, tc.arguments);
+            }
+        }
+    }
+}
+
 fn cmd_run(args: &[String]) -> Result<()> {
     let mut model_dir: Option<PathBuf> = None;
     let mut mmproj_path: Option<PathBuf> = None;
@@ -120,6 +185,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
     let mut system_prompt: Option<String> = None;
     let mut system_file: Option<PathBuf> = None;
     let mut reasoning_effort = ReasoningEffort::default();
+    let mut show_reasoning = true;
     let mut image_path: Option<PathBuf> = None;
     let mut device = Device::Cpu;
     let mut threads = 0usize;
@@ -153,6 +219,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
                 reasoning_effort =
                     ReasoningEffort::parse(next_arg(args, &mut i, "--reasoning-effort")?)?;
             }
+            "--hide-reasoning" => show_reasoning = false,
             "--image" | "-i" => {
                 image_path = Some(PathBuf::from(next_arg(args, &mut i, "--image")?))
             }
@@ -244,6 +311,12 @@ fn cmd_run(args: &[String]) -> Result<()> {
     let prompt_token_count: usize;
     let mut stdout = io::stdout();
 
+    let mut printer = if raw {
+        None
+    } else {
+        Some(CliChannelPrinter::new(show_reasoning))
+    };
+
     let (gen, gen_start) = if let Some(img_path) = image_path {
         let vis_t0 = Instant::now();
         let img = RgbImage::from_file(&img_path)?;
@@ -288,8 +361,13 @@ fn cmd_run(args: &[String]) -> Result<()> {
                 if first_token_at.is_none() {
                     first_token_at = Some(Instant::now());
                 }
-                let _ = write!(stdout, "{}", tok.decode_token(tid));
-                let _ = stdout.flush();
+                let piece = tok.decode_token(tid);
+                if let Some(ref mut p) = printer {
+                    p.push(&piece, &mut stdout);
+                } else {
+                    let _ = write!(stdout, "{piece}");
+                    let _ = stdout.flush();
+                }
                 true
             },
         )?;
@@ -318,13 +396,21 @@ fn cmd_run(args: &[String]) -> Result<()> {
                 if first_token_at.is_none() {
                     first_token_at = Some(Instant::now());
                 }
-                let _ = write!(stdout, "{}", tok.decode_token(tid));
-                let _ = stdout.flush();
+                let piece = tok.decode_token(tid);
+                if let Some(ref mut p) = printer {
+                    p.push(&piece, &mut stdout);
+                } else {
+                    let _ = write!(stdout, "{piece}");
+                    let _ = stdout.flush();
+                }
                 true
             },
         )?;
         (gen, gen_start)
     };
+    if let Some(ref mut p) = printer {
+        p.finish(&mut stdout);
+    }
     println!();
     let total_dt = gen_start.elapsed().as_secs_f64();
     if let Some(t_first) = first_token_at {
@@ -370,6 +456,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
     let mut system_prompt: Option<String> = None;
     let mut system_file: Option<PathBuf> = None;
     let mut reasoning_effort = ReasoningEffort::default();
+    let mut show_reasoning = true;
     let mut device = Device::Cpu;
     let mut threads = 0usize;
     let mut max_tokens = 256usize;
@@ -403,6 +490,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
                 reasoning_effort =
                     ReasoningEffort::parse(next_arg(args, &mut i, "--reasoning-effort")?)?;
             }
+            "--hide-reasoning" => show_reasoning = false,
             "--device" => device = parse_device(next_arg(args, &mut i, "--device")?)?,
             "--threads" => {
                 threads = next_arg(args, &mut i, "--threads")?
@@ -471,7 +559,15 @@ fn cmd_repl(args: &[String]) -> Result<()> {
             break;
         }
         if line == "/help" {
-            println!("Commands:\n  /reset            Clear conversation KV cache\n  /system [TEXT]    Show, set, or clear (/system clear) the system prompt\n  /image <PATH>     Attach a PPM/BMP image to the next prompt\n  /quit             Exit REPL");
+            println!("Commands:\n  /reset            Clear conversation KV cache\n  /system [TEXT]    Show, set, or clear (/system clear) the system prompt\n  /reasoning        Toggle displaying `to=self` reasoning blocks\n  /image <PATH>     Attach a PPM/BMP image to the next prompt\n  /quit             Exit REPL");
+            continue;
+        }
+        if line == "/reasoning" {
+            show_reasoning = !show_reasoning;
+            println!(
+                "[reasoning display: {}]",
+                if show_reasoning { "shown" } else { "hidden" }
+            );
             continue;
         }
         if line == "/system" {
@@ -523,6 +619,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
             "<|eot|>".to_string()
         };
 
+        let mut printer = CliChannelPrinter::new(show_reasoning);
         if let Some(img) = pending_image.take() {
             let (mm_embeds, mm_tokens) =
                 model.encode_image_rgb(&img.data, img.width, img.height)?;
@@ -540,8 +637,7 @@ fn cmd_repl(args: &[String]) -> Result<()> {
                 &params,
                 &stop_tokens,
                 |tid| {
-                    let _ = write!(stdout, "{}", tok.decode_token(tid));
-                    let _ = stdout.flush();
+                    printer.push(&tok.decode_token(tid), &mut stdout);
                     true
                 },
             )?;
@@ -555,12 +651,12 @@ fn cmd_repl(args: &[String]) -> Result<()> {
                 &params,
                 &stop_tokens,
                 |tid| {
-                    let _ = write!(stdout, "{}", tok.decode_token(tid));
-                    let _ = stdout.flush();
+                    printer.push(&tok.decode_token(tid), &mut stdout);
                     true
                 },
             )?;
         }
+        printer.finish(&mut stdout);
         println!();
     }
     Ok(())

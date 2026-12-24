@@ -6,6 +6,7 @@ use std::path::Path;
 
 use crate::error::{Error, Result};
 use crate::json::JsonValue;
+use crate::protocol::{render_atem_tool_call, ChatMessage, ToolChoice, ToolDefinition};
 
 /// Byte-level BPE tokenizer with special token support.
 pub struct Tokenizer {
@@ -333,18 +334,28 @@ impl ReasoningEffort {
     }
 }
 
-const MUSE_VALID_RECIPIENTS: &str = "\
+const MUSE_RECIPIENT_GUIDE: &str = "\
 Use the appropriate recipient for each message:\n\n\
 - \"self\": private reasoning and tool planning.\n\
 - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
-- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
-# Valid recipients: \"self\", \"commentary\", \"user\".";
+- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.";
 
 /// Format Muse-Glimmer-1.5's native `<|start|>system<|message|>...<|eot|>` block,
 /// matching the model's official Jinja `tokenizer.chat_template`.
 pub fn format_system_block(
     instructions: Option<&str>,
     reasoning_effort: ReasoningEffort,
+) -> String {
+    format_system_block_with_tools(instructions, reasoning_effort, &[], &ToolChoice::Auto)
+}
+
+/// Format Muse-Glimmer-1.5's native `<|start|>system<|message|>...<|eot|>` block with optional
+/// OpenAI tool declarations and `tool_choice` directives.
+pub fn format_system_block_with_tools(
+    instructions: Option<&str>,
+    reasoning_effort: ReasoningEffort,
+    tools: &[ToolDefinition],
+    tool_choice: &ToolChoice,
 ) -> String {
     let mut parts: Vec<String> = vec![
         "You are an open source large language model trained by Meta Superintelligence Labs"
@@ -371,9 +382,147 @@ pub fn format_system_block(
     if !has_custom_strength {
         parts.push(format!("Reasoning strength: {}.", reasoning_effort.strength()));
     }
-    parts.push(MUSE_VALID_RECIPIENTS.to_string());
+
+    let active_tools: Vec<&ToolDefinition> = match tool_choice {
+        ToolChoice::None => Vec::new(),
+        ToolChoice::Named(name) => tools.iter().filter(|t| t.name == *name).collect(),
+        ToolChoice::Auto | ToolChoice::Required => tools.iter().collect(),
+    };
+
+    if !active_tools.is_empty() {
+        let mut tool_section = String::from(
+            "# Tools\n\n\
+             You may invoke tools by addressing a message to the tool's recipient name \
+             (`to=<tool_name>`) using ATEM XML syntax:\n\
+             <atem:function_calls>\n\
+             <atem:invoke name=\"tool_name\">\n\
+             <atem:parameter name=\"param_name\">value</atem:parameter>\n\
+             </atem:invoke>\n\
+             </atem:function_calls>\n\n\
+             Available tools:\n",
+        );
+        for t in &active_tools {
+            tool_section.push_str(&format!("\n## {}\n", t.name));
+            if let Some(desc) = t.description.as_deref().filter(|d| !d.is_empty()) {
+                tool_section.push_str(desc);
+                tool_section.push('\n');
+            }
+            if let Some(params) = &t.parameters {
+                tool_section.push_str("Parameters JSON Schema: ");
+                tool_section.push_str(&params.to_json_string());
+                tool_section.push('\n');
+            }
+        }
+        match tool_choice {
+            ToolChoice::Required => {
+                tool_section.push_str(
+                    "\nYou MUST call at least one of the available tools in this turn.",
+                );
+            }
+            ToolChoice::Named(name) => {
+                tool_section.push_str(&format!(
+                    "\nYou MUST call the `{name}` tool in this turn."
+                ));
+            }
+            ToolChoice::Auto | ToolChoice::None => {}
+        }
+        parts.push(tool_section.trim_end().to_string());
+    }
+
+    let mut recipients: Vec<String> = vec![
+        "\"self\"".to_string(),
+        "\"commentary\"".to_string(),
+        "\"user\"".to_string(),
+    ];
+    for t in &active_tools {
+        recipients.push(format!("\"{}\"", t.name));
+    }
+    parts.push(format!(
+        "{MUSE_RECIPIENT_GUIDE}\n\n# Valid recipients: {}.",
+        recipients.join(", ")
+    ));
 
     format!("<|start|>system<|message|>{}<|eot|>", parts.join("\n\n"))
+}
+
+/// Format structured [`ChatMessage`]s (supporting `tool_calls` and `role: "tool"` messages)
+/// using Muse-Glimmer-1.5's native recipient & ATEM chat template.
+pub fn format_chat_messages(
+    messages: &[ChatMessage],
+    add_generation_prompt: bool,
+    reasoning_effort: ReasoningEffort,
+    tools: &[ToolDefinition],
+    tool_choice: &ToolChoice,
+) -> String {
+    let mut out = String::from("<|begin_of_text|>");
+    let (instructions, rest) = if let Some(first) = messages.first() {
+        if first.role == "system" || first.role == "developer" {
+            (Some(first.content.as_str()), &messages[1..])
+        } else {
+            (None, messages)
+        }
+    } else {
+        (None, messages)
+    };
+
+    out.push_str(&format_system_block_with_tools(
+        instructions,
+        reasoning_effort,
+        tools,
+        tool_choice,
+    ));
+
+    for msg in rest {
+        if (msg.role == "system" || msg.role == "developer") && msg.content.is_empty() {
+            continue;
+        }
+        if msg.role == "assistant" {
+            if !msg.tool_calls.is_empty() {
+                if !msg.content.is_empty() {
+                    out.push_str("<|start|>assistant to=commentary<|message|>");
+                    out.push_str(&msg.content);
+                    out.push_str("<|eom|>");
+                }
+                for (idx, tc) in msg.tool_calls.iter().enumerate() {
+                    out.push_str("<|start|>assistant to=");
+                    out.push_str(&tc.name);
+                    out.push_str("<|message|>");
+                    out.push_str(&render_atem_tool_call(&tc.name, &tc.arguments));
+                    if idx + 1 < msg.tool_calls.len() {
+                        out.push_str("<|eom|>");
+                    } else {
+                        out.push_str("<|eot|>");
+                    }
+                }
+            } else {
+                out.push_str("<|start|>assistant to=user<|message|>");
+                out.push_str(&msg.content);
+                out.push_str("<|eot|>");
+            }
+        } else if msg.role == "tool" {
+            let sender = msg
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tool");
+            out.push_str("<|start|>");
+            out.push_str(sender);
+            out.push_str("<|message|>");
+            out.push_str(&msg.content);
+            out.push_str("<|eot|>");
+        } else {
+            out.push_str("<|start|>");
+            out.push_str(&msg.role);
+            out.push_str("<|message|>");
+            out.push_str(&msg.content);
+            out.push_str("<|eot|>");
+        }
+    }
+
+    if add_generation_prompt {
+        out.push_str("<|start|>assistant");
+    }
+    out
 }
 
 /// Format a chat conversation using Muse-Glimmer-1.5's native `<|start|>...<|message|>` template
@@ -383,37 +532,17 @@ pub fn format_chat_template_with_options(
     add_generation_prompt: bool,
     reasoning_effort: ReasoningEffort,
 ) -> String {
-    let mut out = String::from("<|begin_of_text|>");
-    let (instructions, rest) = if let Some((role, content)) = messages.first() {
-        if role == "system" || role == "developer" {
-            (Some(content.as_str()), &messages[1..])
-        } else {
-            (None, messages)
-        }
-    } else {
-        (None, messages)
-    };
-
-    out.push_str(&format_system_block(instructions, reasoning_effort));
-
-    for (role, content) in rest {
-        if (role == "system" || role == "developer") && content.is_empty() {
-            continue;
-        }
-        out.push_str("<|start|>");
-        if role == "assistant" {
-            out.push_str("assistant to=user");
-        } else {
-            out.push_str(role);
-        }
-        out.push_str("<|message|>");
-        out.push_str(content);
-        out.push_str("<|eot|>");
-    }
-    if add_generation_prompt {
-        out.push_str("<|start|>assistant");
-    }
-    out
+    let structured: Vec<ChatMessage> = messages
+        .iter()
+        .map(|(r, c)| ChatMessage::simple(r.as_str(), c.as_str()))
+        .collect();
+    format_chat_messages(
+        &structured,
+        add_generation_prompt,
+        reasoning_effort,
+        &[],
+        &ToolChoice::Auto,
+    )
 }
 
 /// Format a chat conversation using Muse-Glimmer-1.5's native `<|start|>...<|message|>` template
@@ -469,5 +598,70 @@ mod tests {
              <|start|>user<|message|>bye<|eot|>\
              <|start|>assistant"
         ));
+    }
+
+    #[test]
+    fn formats_tools_and_multi_turn_tool_calls_with_atem() {
+        use crate::protocol::{ChatMessage, ToolCall, ToolChoice, ToolDefinition};
+
+        let tools = vec![ToolDefinition {
+            name: "get_weather".into(),
+            description: Some("Fetch current weather for a city.".into()),
+            parameters: Some(
+                JsonValue::parse(r#"{"type":"object","properties":{"city":{"type":"string"}}}"#)
+                    .unwrap(),
+            ),
+        }];
+
+        let messages = vec![
+            ChatMessage::simple("user", "What is the weather in Tokyo?"),
+            ChatMessage {
+                role: "assistant".into(),
+                content: "Checking now.".into(),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "get_weather".into(),
+                    arguments: r#"{"city":"Tokyo"}"#.into(),
+                }],
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: r#"{"temp_c":21}"#.into(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".into()),
+                name: Some("get_weather".into()),
+            },
+        ];
+
+        let rendered = format_chat_messages(
+            &messages,
+            true,
+            ReasoningEffort::Medium,
+            &tools,
+            &ToolChoice::Auto,
+        );
+        assert!(rendered.contains("# Tools"));
+        assert!(rendered.contains("## get_weather"));
+        assert!(rendered.contains(
+            "# Valid recipients: \"self\", \"commentary\", \"user\", \"get_weather\"."
+        ));
+        assert!(rendered.contains("<|start|>assistant to=commentary<|message|>Checking now.<|eom|>"));
+        assert!(rendered.contains("<|start|>assistant to=get_weather<|message|><atem:function_calls>"));
+        assert!(rendered.contains("<atem:parameter name=\"city\">Tokyo</atem:parameter>"));
+        assert!(rendered.contains("<|start|>get_weather<|message|>{\"temp_c\":21}<|eot|>"));
+        assert!(rendered.ends_with("<|start|>assistant"));
+
+        // ToolChoice::None should omit tool declarations and exclude tool recipients.
+        let no_tools = format_chat_messages(
+            &messages[..1],
+            true,
+            ReasoningEffort::Low,
+            &tools,
+            &ToolChoice::None,
+        );
+        assert!(!no_tools.contains("# Tools"));
+        assert!(no_tools.contains("# Valid recipients: \"self\", \"commentary\", \"user\"."));
     }
 }

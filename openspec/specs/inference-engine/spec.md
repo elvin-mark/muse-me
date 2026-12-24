@@ -106,3 +106,10 @@ The HTTP inference server (`muse-me serve`) SHALL maintain a thread-safe KV pref
 #### Scenario: Health and usage reporting
 - **WHEN** a client queries `GET /health` or invokes `/v1/chat/completions` / `/v1/completions`
 - **THEN** `GET /health` SHALL include `"prefix_cache": true`, and non-streaming usage payloads SHALL include `"prompt_tokens_details":{"cached_tokens":N}`.
+
+### Requirement: Muse-Glimmer Recipient Channel Parsing, Reasoning Split, and ATEM Tool Calling
+The engine MUST parse Muse-Glimmer-1.5 recipient channels (`to=self`, `to=commentary`, `to=user`, and `to=<tool_name>`) delimited by `<|message|>`, `<|eom|>`, and `<|eot|>` (stopping only on `<|eot|>`, never `<|eom|>`), and support OpenAI `tools`, `tool_choice`, `tool_calls`, and `role: "tool"` messages via Muse-Glimmer's ATEM XML protocol (`<atem:function_calls>`, `<atem:invoke>`, `<atem:parameter>`).
+
+#### Scenario: OpenAI reasoning split and ATEM tool calling (streaming and non-streaming)
+- **WHEN** a client sends `POST /v1/chat/completions` (with or without `stream: true`) including optional `tools`, `tool_choice`, or multi-turn `tool` messages
+- **THEN** the chat template SHALL inject tool schemas and valid recipient names into the system block, render historical assistant `tool_calls` in ATEM XML, and parse generated `to=self` blocks into `reasoning_content`, `to=user`/`to=commentary` into `content`, and `to=<tool>` ATEM blocks into structured OpenAI `tool_calls` with `finish_reason: "tool_calls"` (falling back cleanly to plain `content` when no channel header is present).
