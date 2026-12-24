@@ -266,6 +266,23 @@ pub fn parse_atem_tool_calls(
         cursor = next_cursor;
     }
 
+    // Direct `<atem:parameter>` tags inside a `to=<tool_name>` block (without `<atem:invoke>` wrapper).
+    if calls.is_empty() && body.contains("<atem:parameter") {
+        if let Some(tool_name) = fallback_tool_name {
+            if !tool_name.is_empty() {
+                let args_map = parse_atem_parameters(body);
+                if !args_map.is_empty() {
+                    *next_id += 1;
+                    calls.push(ToolCall {
+                        id: format!("call_{}", *next_id),
+                        name: tool_name.to_string(),
+                        arguments: JsonValue::Object(args_map).to_json_string(),
+                    });
+                }
+            }
+        }
+    }
+
     // Fallback: if a `to=<tool_name>` block emitted raw JSON instead of ATEM XML.
     if calls.is_empty() {
         if let Some(tool_name) = fallback_tool_name {
@@ -298,6 +315,16 @@ fn extract_xml_attr(attrs: &str, attr_name: &str) -> Option<String> {
     if let Some(pos) = attrs.find(&single_pat) {
         let val_start = &attrs[pos + single_pat.len()..];
         if let Some(end) = val_start.find('\'') {
+            return Some(unescape_xml(&val_start[..end]));
+        }
+    }
+    let bare_pat = format!("{attr_name}=");
+    if let Some(pos) = attrs.find(&bare_pat) {
+        let val_start = &attrs[pos + bare_pat.len()..];
+        let end = val_start
+            .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+            .unwrap_or(val_start.len());
+        if end > 0 {
             return Some(unescape_xml(&val_start[..end]));
         }
     }
@@ -853,5 +880,20 @@ mod tests {
         let parsed = parse_assistant_output(raw);
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].arguments, r#"{"zip":"02139"}"#);
+    }
+
+    #[test]
+    fn parses_direct_atem_parameters_and_unquoted_attr_names() {
+        let raw = " to=write<|message|><atem:parameter name=content>#include <stdio.h>\nint main(void) { return 0; }\n</atem:parameter>\n<atem:parameter name=\"path\">/root/test/hello.c</atem:parameter><|eot|>";
+        let parsed = parse_assistant_output(raw);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "write");
+        let args = JsonValue::parse(&parsed.tool_calls[0].arguments).unwrap();
+        assert_eq!(args.get("path").and_then(JsonValue::as_str), Some("/root/test/hello.c"));
+        assert!(args
+            .get("content")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .contains("#include <stdio.h>"));
     }
 }
