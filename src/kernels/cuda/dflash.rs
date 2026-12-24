@@ -4,11 +4,7 @@ use crate::core::error::Result;
 #[cfg(feature = "cuda")]
 use crate::core::error::Error;
 use crate::core::tensor::TensorView;
-#[cfg(feature = "cuda")]
-use crate::core::tensor::DType;
 use crate::model::config::DFlashConfig;
-#[cfg(feature = "cuda")]
-use crate::model::config::TextConfig;
 
 use super::kv_cache::GpuDFlashKvCache;
 use super::CudaBackend;

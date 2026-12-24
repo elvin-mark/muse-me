@@ -77,7 +77,7 @@ pub struct GpuKvCache {
     #[cfg(feature = "cuda")]
     pub(super) decode_graph: Option<CudaGraphExec>,
     #[cfg(feature = "cuda")]
-    captured_scratch_gen: u64,
+    pub(super) captured_scratch_gen: u64,
 }
 
 impl GpuKvCache {

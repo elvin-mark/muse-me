@@ -3,10 +3,10 @@
 use crate::core::error::Result;
 #[cfg(feature = "cuda")]
 use crate::core::error::Error;
-use crate::core::tensor::{DType, TensorView};
+#[cfg(not(feature = "cuda"))]
+use crate::core::tensor::DType;
+use crate::core::tensor::TensorView;
 use crate::model::config::TextConfig;
-#[cfg(feature = "cuda")]
-use crate::model::config::TextLayerType;
 
 use super::kv_cache::GpuKvCache;
 use super::CudaBackend;

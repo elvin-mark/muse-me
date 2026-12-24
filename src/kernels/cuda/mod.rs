@@ -22,8 +22,6 @@ pub use memory::CudaBuf;
 
 use crate::core::error::{Error, Result};
 use crate::core::tensor::TensorView;
-#[cfg(feature = "cuda")]
-use crate::core::tensor::DType;
 
 #[cfg(feature = "cuda")]
 use std::collections::HashMap;

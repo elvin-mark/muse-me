@@ -121,7 +121,7 @@ unsafe impl Send for PinnedBuf {}
 
 #[cfg(feature = "cuda")]
 impl PinnedBuf {
-    fn alloc(bytes: usize) -> Result<Self> {
+    pub(super) fn alloc(bytes: usize) -> Result<Self> {
         let cap = bytes.max(4);
         let ptr = unsafe { ffi::muse_cuda_host_alloc(cap) };
         if ptr.is_null() {
@@ -130,7 +130,7 @@ impl PinnedBuf {
         Ok(Self { ptr, bytes: cap })
     }
 
-    fn ensure(&mut self, bytes: usize) -> Result<()> {
+    pub(super) fn ensure(&mut self, bytes: usize) -> Result<()> {
         if bytes > self.bytes {
             *self = Self::alloc(bytes)?;
         }
@@ -164,7 +164,7 @@ impl Drop for PinnedBuf {
 /// Safe RAII handle for an instantiated `cudaGraphExec_t`.
 #[cfg(feature = "cuda")]
 pub(super) struct CudaGraphExec {
-    ptr: *mut std::ffi::c_void,
+    pub(super) ptr: *mut std::ffi::c_void,
 }
 
 #[cfg(feature = "cuda")]
