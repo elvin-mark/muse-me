@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::json::JsonValue;
+use crate::core::json::JsonValue;
 
 /// OpenAI function tool definition passed in `tools: [...]`.
 #[derive(Debug, Clone, PartialEq)]

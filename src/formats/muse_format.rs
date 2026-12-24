@@ -13,10 +13,10 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use crate::error::{Error, Result};
-use crate::json::json_quote;
-use crate::safetensors::SafetensorsStore;
-use crate::tensor::{decode_to_f32, quantize_row_q4_0, quantize_row_q8_0, DType};
+use crate::core::error::{Error, Result};
+use crate::core::json::json_quote;
+use crate::formats::safetensors::SafetensorsStore;
+use crate::core::tensor::{decode_to_f32, quantize_row_q4_0, quantize_row_q8_0, DType};
 
 /// 8-byte magic header for `.muse` quantized checkpoints.
 pub const MUSE_MAGIC: &[u8; 8] = b"MUSEBIN1";

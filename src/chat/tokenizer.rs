@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use crate::error::{Error, Result};
-use crate::json::JsonValue;
-use crate::protocol::{render_atem_tool_call, ChatMessage, ToolChoice, ToolDefinition};
+use crate::core::error::{Error, Result};
+use crate::core::json::JsonValue;
+use crate::chat::protocol::{render_atem_tool_call, ChatMessage, ToolChoice, ToolDefinition};
 
 /// Byte-level BPE tokenizer with special token support.
 pub struct Tokenizer {
@@ -602,7 +602,7 @@ mod tests {
 
     #[test]
     fn formats_tools_and_multi_turn_tool_calls_with_atem() {
-        use crate::protocol::{ChatMessage, ToolCall, ToolChoice, ToolDefinition};
+        use crate::chat::protocol::{ChatMessage, ToolCall, ToolChoice, ToolDefinition};
 
         let tools = vec![ToolDefinition {
             name: "get_weather".into(),

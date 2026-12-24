@@ -7,7 +7,7 @@ use std::fs::File;
 use std::ops::Deref;
 use std::path::Path;
 
-use crate::error::Result;
+use crate::core::error::Result;
 
 #[cfg(unix)]
 mod unix_mmap {

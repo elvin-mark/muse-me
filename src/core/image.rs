@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::error::{Error, Result};
+use crate::core::error::{Error, Result};
 
 /// Decoded 8-bit RGB image (`data.len() == width * height * 3`).
 #[derive(Debug, Clone)]

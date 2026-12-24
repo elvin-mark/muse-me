@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::error::{Error, Result};
+use crate::core::error::{Error, Result};
 
 /// A dynamically typed JSON value.
 #[derive(Debug, Clone, PartialEq)]

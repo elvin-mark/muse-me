@@ -1,245 +1,26 @@
-//! Pure-Rust OpenAI-compatible HTTP/1.1 + SSE inference server.
-//!
-//! Exposes:
-//! - `GET  /health`
-//! - `GET  /v1/models`
-//! - `POST /v1/completions`
-//! - `POST /v1/chat/completions` (streaming SSE & non-streaming, text & multimodal `image_url`)
+//! OpenAI `/v1/completions` and `/v1/chat/completions` endpoint handlers.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::Write;
+use std::net::TcpStream;
 
-use crate::error::{Error, Result};
-use crate::image::RgbImage;
-use crate::json::{json_quote, JsonValue};
-use crate::model::sampler::SamplingParams;
-use crate::model::{InferenceSession, MuseGlimmerModel};
-use crate::protocol::{
+use crate::chat::protocol::{
     parse_assistant_output, ChannelEvent, ChannelStreamParser, ChatMessage, ToolCall, ToolChoice,
     ToolDefinition,
 };
-use crate::tokenizer::{format_chat_messages, ReasoningEffort};
+use crate::chat::tokenizer::{format_chat_messages, ReasoningEffort};
+use crate::core::error::{Error, Result};
+use crate::core::image::RgbImage;
+use crate::core::json::{json_quote, JsonValue};
+use crate::model::sampler::SamplingParams;
+use crate::model::MuseGlimmerModel;
 
-struct PrefixCacheSlot {
-    tokens: Vec<u32>,
-    session: InferenceSession,
-}
+use super::http::{
+    write_chat_sse_delta, write_chat_sse_done, write_chat_sse_reasoning_delta,
+    write_chat_sse_tool_call_delta, write_error, write_response, write_sse_headers,
+};
+use super::{unix_ts, PrefixCache};
 
-/// Thread-safe single-slot KV prefix cache for reusing system prompts and multi-turn chat KV
-/// across consecutive HTTP requests.
-struct PrefixCache {
-    slot: Mutex<Option<PrefixCacheSlot>>,
-}
-
-impl PrefixCache {
-    fn new() -> Self {
-        Self {
-            slot: Mutex::new(None),
-        }
-    }
-
-    fn checkout(
-        &self,
-        model: &MuseGlimmerModel,
-        prompt_ids: &[u32],
-        max_tokens: usize,
-    ) -> (InferenceSession, usize) {
-        let taken = self
-            .slot
-            .lock()
-            .expect("prefix cache mutex poisoned")
-            .take();
-        let Some(mut entry) = taken else {
-            return (model.new_session(prompt_ids.len() + max_tokens + 16), 0);
-        };
-
-        let lcp = entry
-            .tokens
-            .iter()
-            .zip(prompt_ids.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-
-        let reuse_len = if lcp == entry.tokens.len() && lcp == prompt_ids.len() && lcp > 0 {
-            lcp
-        } else {
-            lcp.min(prompt_ids.len().saturating_sub(1))
-        };
-
-        let draft_feat_stride = model.drafter.as_ref().map_or(0, |d| {
-            d.config.target_layer_ids.len() * model.config.text.hidden_size
-        });
-
-        if reuse_len > 0
-            && entry.session.truncate_to(
-                reuse_len,
-                model.config.text.sliding_window,
-                draft_feat_stride,
-            )
-        {
-            return (entry.session, reuse_len);
-        }
-
-        entry.session.reset();
-        (entry.session, 0)
-    }
-
-    fn checkin(&self, session: InferenceSession, prompt_ids: &[u32], gen_tokens: &[u32]) {
-        let kv_pos = session.kv.current_pos();
-        let mut tokens = Vec::with_capacity(kv_pos);
-        tokens.extend_from_slice(prompt_ids);
-        tokens.extend_from_slice(gen_tokens);
-        tokens.truncate(kv_pos);
-        if tokens.len() == kv_pos && kv_pos > 0 {
-            *self.slot.lock().expect("prefix cache mutex poisoned") =
-                Some(PrefixCacheSlot { tokens, session });
-        }
-    }
-}
-
-/// Start the blocking OpenAI-compatible HTTP server on `host:port`.
-pub fn serve(
-    model: Arc<MuseGlimmerModel>,
-    model_name: String,
-    host: &str,
-    port: u16,
-    default_system_prompt: Option<String>,
-    default_reasoning_effort: ReasoningEffort,
-) -> Result<()> {
-    let addr = format!("{host}:{port}");
-    let listener = TcpListener::bind(&addr)?;
-    eprintln!(
-        "muse-me server listening on http://{addr} (model={model_name}, backend={})",
-        model.backend.describe()
-    );
-
-    let default_sys = Arc::new(default_system_prompt);
-    let prefix_cache = Arc::new(PrefixCache::new());
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        let model_ref = Arc::clone(&model);
-        let name_ref = model_name.clone();
-        let sys_ref = Arc::clone(&default_sys);
-        let cache_ref = Arc::clone(&prefix_cache);
-        thread::spawn(move || {
-            if let Err(e) = handle_connection(
-                stream,
-                &model_ref,
-                &name_ref,
-                sys_ref.as_deref(),
-                default_reasoning_effort,
-                &cache_ref,
-            ) {
-                eprintln!("[server] request error: {e}");
-            }
-        });
-    }
-    Ok(())
-}
-
-struct HttpRequest {
-    method: String,
-    path: String,
-    body: Vec<u8>,
-}
-
-fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req_line = String::new();
-    let n = reader.read_line(&mut req_line)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return Err(Error::Server("malformed HTTP request line".into()));
-    }
-    let method = parts[0].to_string();
-    let path = parts[1].split('?').next().unwrap_or(parts[1]).to_string();
-
-    let mut content_length = 0usize;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
-            }
-        }
-    }
-
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body)?;
-    }
-
-    Ok(Some(HttpRequest { method, path, body }))
-}
-
-fn handle_connection(
-    mut stream: TcpStream,
-    model: &MuseGlimmerModel,
-    model_name: &str,
-    default_system_prompt: Option<&str>,
-    default_reasoning_effort: ReasoningEffort,
-    prefix_cache: &PrefixCache,
-) -> Result<()> {
-    let Some(req) = read_http_request(&mut stream)? else {
-        return Ok(());
-    };
-
-    match (req.method.as_str(), req.path.as_str()) {
-        ("OPTIONS", _) => {
-            write_response(&mut stream, "204 No Content", "text/plain", "")?;
-        }
-        ("GET", "/health") => {
-            let body = format!(
-                "{{\"status\":\"ok\",\"model\":{},\"backend\":{},\"vision\":{},\"drafter\":{},\"prefix_cache\":true}}",
-                json_quote(model_name),
-                json_quote(&model.backend.describe()),
-                model.vision.is_some(),
-                model.drafter.is_some()
-            );
-            write_response(&mut stream, "200 OK", "application/json", &body)?;
-        }
-        ("GET", "/v1/models") => {
-            let now = unix_ts();
-            let body = format!(
-                "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":{now},\"owned_by\":\"muse-me\"}}]}}",
-                json_quote(model_name)
-            );
-            write_response(&mut stream, "200 OK", "application/json", &body)?;
-        }
-        ("POST", "/v1/completions") => {
-            handle_completions(&mut stream, model, model_name, &req.body, prefix_cache)?;
-        }
-        ("POST", "/v1/chat/completions") => {
-            handle_chat_completions(
-                &mut stream,
-                model,
-                model_name,
-                &req.body,
-                default_system_prompt,
-                default_reasoning_effort,
-                prefix_cache,
-            )?;
-        }
-        _ => {
-            let err = r#"{"error":{"message":"Not Found","type":"invalid_request_error"}}"#;
-            write_response(&mut stream, "404 Not Found", "application/json", err)?;
-        }
-    }
-    Ok(())
-}
-
-fn handle_completions(
+pub(crate) fn handle_completions(
     stream: &mut TcpStream,
     model: &MuseGlimmerModel,
     model_name: &str,
@@ -330,7 +111,7 @@ fn handle_completions(
     Ok(())
 }
 
-fn handle_chat_completions(
+pub(crate) fn handle_chat_completions(
     stream: &mut TcpStream,
     model: &MuseGlimmerModel,
     model_name: &str,
@@ -598,6 +379,26 @@ fn handle_chat_completions(
     Ok(())
 }
 
+fn parse_sampling_params(json: &JsonValue) -> SamplingParams {
+    SamplingParams {
+        temperature: json
+            .get("temperature")
+            .and_then(JsonValue::as_f32)
+            .unwrap_or(0.0),
+        top_p: json.get("top_p").and_then(JsonValue::as_f32).unwrap_or(0.9),
+        top_k: json
+            .get("top_k")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(40),
+        repeat_penalty: json
+            .get("repeat_penalty")
+            .and_then(JsonValue::as_f32)
+            .unwrap_or(1.0),
+        repeat_last_n: 64,
+        seed: json.get("seed").and_then(JsonValue::as_u64).unwrap_or(42),
+    }
+}
+
 fn parse_incoming_tool_calls(msg: &JsonValue) -> Vec<ToolCall> {
     let mut out = Vec::new();
     let Some(arr) = msg.get("tool_calls").and_then(JsonValue::as_array) else {
@@ -722,132 +523,6 @@ fn emit_sse_events(
         }
     }
     true
-}
-
-fn parse_sampling_params(json: &JsonValue) -> SamplingParams {
-    SamplingParams {
-        temperature: json
-            .get("temperature")
-            .and_then(JsonValue::as_f32)
-            .unwrap_or(0.0),
-        top_p: json.get("top_p").and_then(JsonValue::as_f32).unwrap_or(0.9),
-        top_k: json
-            .get("top_k")
-            .and_then(JsonValue::as_usize)
-            .unwrap_or(40),
-        repeat_penalty: json
-            .get("repeat_penalty")
-            .and_then(JsonValue::as_f32)
-            .unwrap_or(1.0),
-        repeat_last_n: 64,
-        seed: json.get("seed").and_then(JsonValue::as_u64).unwrap_or(42),
-    }
-}
-
-fn write_response(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    body: &str,
-) -> Result<()> {
-    let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(hdr.as_bytes())?;
-    stream.write_all(body.as_bytes())?;
-    stream.flush()?;
-    Ok(())
-}
-
-fn write_error(stream: &mut TcpStream, status: &str, message: &str) -> Result<()> {
-    let body = format!(
-        "{{\"error\":{{\"message\":{},\"type\":\"invalid_request_error\"}}}}",
-        json_quote(message)
-    );
-    write_response(stream, status, "application/json", &body)
-}
-
-fn write_sse_headers(stream: &mut TcpStream) -> Result<()> {
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-    stream.write_all(hdr.as_bytes())?;
-    stream.flush()?;
-    Ok(())
-}
-
-fn write_chat_sse_delta(
-    stream: &mut TcpStream,
-    id: &str,
-    created: u64,
-    model_name: &str,
-    delta: &str,
-) -> bool {
-    let chunk = format!(
-        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
-        json_quote(id),
-        json_quote(model_name),
-        json_quote(delta)
-    );
-    stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
-}
-
-fn write_chat_sse_reasoning_delta(
-    stream: &mut TcpStream,
-    id: &str,
-    created: u64,
-    model_name: &str,
-    delta: &str,
-) -> bool {
-    let chunk = format!(
-        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":{}}},\"finish_reason\":null}}]}}\n\n",
-        json_quote(id),
-        json_quote(model_name),
-        json_quote(delta)
-    );
-    stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
-}
-
-fn write_chat_sse_tool_call_delta(
-    stream: &mut TcpStream,
-    id: &str,
-    created: u64,
-    model_name: &str,
-    index: usize,
-    tc: &ToolCall,
-) -> bool {
-    let chunk = format!(
-        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}\n\n",
-        json_quote(id),
-        json_quote(model_name),
-        json_quote(&tc.id),
-        json_quote(&tc.name),
-        json_quote(&tc.arguments)
-    );
-    stream.write_all(chunk.as_bytes()).is_ok() && stream.flush().is_ok()
-}
-
-fn write_chat_sse_done(
-    stream: &mut TcpStream,
-    id: &str,
-    created: u64,
-    model_name: &str,
-    finish_reason: &str,
-) -> Result<()> {
-    let done = format!(
-        "data: {{\"id\":{},\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":{},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":{}}}]}}\n\ndata: [DONE]\n\n",
-        json_quote(id),
-        json_quote(model_name),
-        json_quote(finish_reason)
-    );
-    stream.write_all(done.as_bytes())?;
-    stream.flush()?;
-    Ok(())
-}
-
-fn unix_ts() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

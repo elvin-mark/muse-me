@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 
-use crate::config::{
+use crate::model::config::{
     DFlashConfig, MuseGlimmerConfig, TextConfig, TextLayerType, VisionConfig, VisionLayerType,
 };
-use crate::error::{Error, Result};
-use crate::tensor::DType;
-use crate::tokenizer::Tokenizer;
+use crate::core::error::{Error, Result};
+use crate::core::tensor::DType;
+use crate::chat::tokenizer::Tokenizer;
 
 /// 4-byte GGUF file magic.
 pub const GGUF_MAGIC: &[u8; 4] = b"GGUF";

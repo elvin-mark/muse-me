@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::error::{Error, Result};
-use crate::gguf::{self, GgufValue, GGUF_MAGIC};
-use crate::json::JsonValue;
-use crate::mmap::MmapFile;
-use crate::muse_format::MUSE_MAGIC;
-use crate::tensor::{DType, TensorView};
+use crate::core::error::{Error, Result};
+use crate::formats::gguf::{self, GgufValue, GGUF_MAGIC};
+use crate::core::json::JsonValue;
+use crate::core::mmap::MmapFile;
+use crate::formats::muse_format::MUSE_MAGIC;
+use crate::core::tensor::{DType, TensorView};
 
 struct TensorEntry {
     shard_idx: usize,
@@ -339,7 +339,7 @@ fn discover_shards(path: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf::config_from_gguf;
+    use crate::formats::gguf::config_from_gguf;
     use crate::kernels::{Backend, Device};
     use crate::model::vision::VisionEncoder;
 

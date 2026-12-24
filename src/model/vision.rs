@@ -1,10 +1,10 @@
 //! Muse-Glimmer ViT-G/14 perception encoder, adapter, projection, and RGB image/video preprocessing.
 
-use crate::config::{MuseGlimmerConfig, VisionConfig, VisionLayerType};
-use crate::error::{Error, Result};
+use crate::model::config::{MuseGlimmerConfig, VisionConfig, VisionLayerType};
+use crate::core::error::{Error, Result};
 use crate::kernels::{scalar, Backend};
-use crate::safetensors::SafetensorsStore;
-use crate::tensor::{DType, TensorView};
+use crate::formats::safetensors::SafetensorsStore;
+use crate::core::tensor::{DType, TensorView};
 
 struct VisionLayerBiasNorms {
     norm1_w: Vec<f32>,

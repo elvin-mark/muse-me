@@ -2,7 +2,7 @@
 //!
 //! Supports zero-copy views over `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0` buffers.
 
-use crate::error::{Error, Result};
+use crate::core::error::{Error, Result};
 
 /// Supported tensor element / quantization formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

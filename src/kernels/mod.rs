@@ -6,10 +6,10 @@ pub mod scalar;
 pub mod simd_arm;
 pub mod simd_x86;
 
-use crate::error::Result;
+use crate::core::error::Result;
 use crate::kernels::cpu::{CpuBackend, SimdLevel};
 use crate::kernels::cuda::CudaBackend;
-use crate::tensor::TensorView;
+use crate::core::tensor::TensorView;
 
 /// Target execution device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

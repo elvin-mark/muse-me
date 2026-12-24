@@ -9,7 +9,7 @@
 use std::arch::aarch64::*;
 
 #[cfg(target_arch = "aarch64")]
-use crate::tensor::{f16_to_f32_fast, unpack_q4_k_scales_mins, BlockQ8KAct, BlockQ8_0Act};
+use crate::core::tensor::{f16_to_f32_fast, unpack_q4_k_scales_mins, BlockQ8KAct, BlockQ8_0Act};
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -919,7 +919,7 @@ pub unsafe fn axpy_f32_neon(dst: &mut [f32], src: &[f32], scale: f32) {
 mod tests {
     use super::*;
     use crate::kernels::scalar;
-    use crate::tensor::{
+    use crate::core::tensor::{
         quantize_activations_q8_0, quantize_activations_q8_k, quantize_row_q4_0, quantize_row_q8_0,
         DType,
     };
@@ -1057,7 +1057,7 @@ mod tests {
         // BF16 NEON vs scalar
         let mut bf = Vec::with_capacity(512);
         for &val in &w {
-            bf.extend_from_slice(&crate::tensor::f32_to_bf16(val).to_le_bytes());
+            bf.extend_from_slice(&crate::core::tensor::f32_to_bf16(val).to_le_bytes());
         }
         let sbf = scalar::dot_f32_bytes_scalar(&x, &bf, DType::BF16);
         let vbf = unsafe { dot_bf16_neon(&x, &bf) };

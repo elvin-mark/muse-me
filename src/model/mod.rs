@@ -1,5 +1,6 @@
 //! High-level `MuseGlimmerModel` engine combining decoder, vision tower, KV cache, and generation.
 
+pub mod config;
 pub mod decoder;
 pub mod dflash;
 pub mod kv_cache;
@@ -8,8 +9,8 @@ pub mod vision;
 
 use std::path::Path;
 
-use crate::config::MuseGlimmerConfig;
-use crate::error::{Error, Result};
+use crate::model::config::MuseGlimmerConfig;
+use crate::core::error::{Error, Result};
 use crate::kernels::cuda::GpuKvCache;
 use crate::kernels::{Backend, Device};
 use crate::model::decoder::{DecoderScratch, HiddenTap, TextDecoder};
@@ -17,8 +18,8 @@ use crate::model::dflash::{DFlashDrafter, DFlashSession};
 use crate::model::kv_cache::KvCache;
 use crate::model::sampler::{apply_repeat_penalty, sample_token, Rng, SamplingParams};
 use crate::model::vision::VisionEncoder;
-use crate::safetensors::SafetensorsStore;
-use crate::tokenizer::Tokenizer;
+use crate::formats::safetensors::SafetensorsStore;
+use crate::chat::tokenizer::Tokenizer;
 
 /// Cumulative speculative decoding telemetry for a session.
 #[derive(Debug, Clone, Default)]
@@ -154,7 +155,7 @@ impl MuseGlimmerModel {
         let config = if cfg_file.is_file() {
             MuseGlimmerConfig::from_path(&cfg_file)?
         } else if !store.gguf_meta().is_empty() {
-            crate::gguf::config_from_gguf(store.gguf_meta())?
+            crate::formats::gguf::config_from_gguf(store.gguf_meta())?
         } else {
             return Err(Error::Config(format!(
                 "no config.json found in '{}' and no GGUF metadata available",
@@ -198,7 +199,7 @@ impl MuseGlimmerModel {
         let tokenizer = if tok_path.is_file() {
             Some(Tokenizer::from_file(&tok_path)?)
         } else if !store.gguf_meta().is_empty() {
-            crate::gguf::tokenizer_from_gguf(store.gguf_meta())
+            crate::formats::gguf::tokenizer_from_gguf(store.gguf_meta())
         } else {
             None
         };
@@ -599,7 +600,7 @@ impl MuseGlimmerModel {
                 .config
                 .text
                 .layer_types
-                .contains(&crate::config::TextLayerType::SlidingAttention)
+                .contains(&crate::model::config::TextLayerType::SlidingAttention)
             {
                 self.config.text.sliding_window.max(2)
             } else {

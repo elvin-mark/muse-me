@@ -25,6 +25,11 @@ fn detect_local_cuda_arch() -> Option<String> {
 fn main() {
     println!("cargo:rerun-if-changed=cuda/muse_kernels.cu");
     println!("cargo:rerun-if-changed=cuda/muse_kernels.h");
+    println!("cargo:rerun-if-changed=cuda/common.cuh");
+    println!("cargo:rerun-if-changed=cuda/gemm_quant.cuh");
+    println!("cargo:rerun-if-changed=cuda/gemm_dense.cuh");
+    println!("cargo:rerun-if-changed=cuda/elementwise.cuh");
+    println!("cargo:rerun-if-changed=cuda/attention.cuh");
     println!("cargo:rerun-if-env-changed=CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=NVCC");

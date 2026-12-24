@@ -1,6 +1,6 @@
 //! Portable scalar compute kernels (also used as reference and fallback).
 
-use crate::tensor::{
+use crate::core::tensor::{
     bf16_to_f32, f16_to_f32, f16_to_f32_fast, ggml_k4_scale_min, BlockQ4_0, BlockQ8KAct,
     BlockQ8_0, BlockQ8_0Act, DType,
 };
@@ -137,8 +137,8 @@ pub fn dot_f32_bytes_scalar(x: &[f32], w_bytes: &[u8], dtype: DType) -> f32 {
                 let qs = &chunk[16..144];
                 let base = b_idx * 256;
                 for c in 0..4 {
-                    let (sc0, m0) = crate::tensor::ggml_k4_scale_min(2 * c, scales);
-                    let (sc1, m1) = crate::tensor::ggml_k4_scale_min(2 * c + 1, scales);
+                    let (sc0, m0) = crate::core::tensor::ggml_k4_scale_min(2 * c, scales);
+                    let (sc1, m1) = crate::core::tensor::ggml_k4_scale_min(2 * c + 1, scales);
                     let d1 = d * sc0 as f32;
                     let min1 = dmin * m0 as f32;
                     let d2 = d * sc1 as f32;

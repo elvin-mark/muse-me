@@ -3,8 +3,8 @@
 use std::fs;
 use std::path::Path;
 
-use crate::error::{Error, Result};
-use crate::json::JsonValue;
+use crate::core::error::{Error, Result};
+use crate::core::json::JsonValue;
 
 /// Per-layer attention pattern for the language model decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

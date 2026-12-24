@@ -6,23 +6,14 @@
 
 | Module | Responsibility |
 | --- | --- |
-| `src/mmap.rs` | Safe POSIX `mmap`/`munmap` wrapper for zero-copy weight access across multi-shard 30B checkpoints |
-| `src/safetensors.rs` | Unified zero-copy loader for `.safetensors`, `.muse`, and `.gguf` shards |
-| `src/gguf.rs` | Pure-Rust GGUF v2/v3 parser, llama.cpp tensor name mapper, and embedded config/tokenizer extractor |
-| `src/muse_format.rs` | Compact 64-byte-aligned `.muse` binary checkpoint writer and `Q8_0`/`Q4_0` quantizer |
-| `src/config.rs` | `MuseGlimmerConfig` (`text_config` + `vision_config`) parser with 30B defaults |
-| `src/tensor.rs` | `DType` (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`), `TensorView`, conversion and quantization helpers |
-| `src/threadpool.rs` | Persistent condvar-synchronized worker thread pool (`parallel_for`) |
-| `src/kernels/` | Compute backend abstraction (`cpu.rs`, `simd_x86.rs`, `simd_arm.rs`, `scalar.rs`, `cuda.rs`) |
-| `src/model/kv_cache.rs` | Hybrid KV cache: bounded ring buffer (`sliding_window`) for local layers, dynamic buffer for global layers |
-| `src/model/decoder.rs` | Muse-Glimmer language decoder prefill, decode, hidden-state tapping (`HiddenTap`), and multi-token verification |
-| `src/model/dflash.rs` | DFlash / DFlash-2 block-diffusion drafter (`DFlash2DraftModel`), `DFlashGroupedConv`, and `CandidateSelector` |
-| `src/model/vision.rs` | ViT-G/14 vision encoder, pixel shuffle, vision adapter, projection, and RGB image/video preprocessing |
-| `src/model/sampler.rs` | Greedy, temperature, top-k, top-p (nucleus), and repetition penalty sampling |
-| `src/tokenizer.rs` | Byte-level BPE tokenizer (`tokenizer.json`) + Muse-Glimmer chat template |
-| `src/image.rs` | Zero-dependency PPM (`P6`/`P3`), 24/32-bit BMP, and Base64 decoder |
-| `src/cli.rs` | `run`, `repl`, `serve`, and `verify` subcommands |
-| `src/server.rs` | Multi-threaded HTTP/1.1 + SSE OpenAI-compatible API server |
+| `src/core/` | Low-level zero-dep primitives: `error.rs`, `json.rs`, `mmap.rs`, `tensor.rs` (`DType`, `TensorView`, quant helpers), `threadpool.rs`, and `image.rs` (PPM/BMP/Base64) |
+| `src/formats/` | Zero-copy checkpoint loaders & writers: `safetensors.rs` (unified store), `gguf.rs` (GGUF v2/v3 + llama.cpp mapping), and `muse_format.rs` (64B-aligned `.muse` quantizer) |
+| `src/kernels/` | Compute backends: `cpu.rs`, `simd_x86/{mod,avx2,avx512}.rs`, `simd_arm.rs`, `scalar.rs`, and `cuda/{mod,ffi,memory,kv_cache,decoder,dflash}.rs` |
+| `cuda/` | CUDA C++ kernel library: `muse_kernels.cu` (`extern "C"` launchers), `common.cuh`, `gemm_quant.cuh`, `gemm_dense.cuh`, `attention.cuh`, `elementwise.cuh`, `muse_kernels.h` |
+| `src/model/` | Architecture & runtime: `config.rs`, `kv_cache.rs`, `decoder.rs`, `dflash.rs`, `vision.rs`, `sampler.rs`, and `mod.rs` (`MuseGlimmerModel` / `InferenceSession`) |
+| `src/chat/` | `tokenizer.rs` (byte-level BPE + Muse-Glimmer chat/tool template) and `protocol.rs` (recipient channel streaming parser & ATEM tool calls) |
+| `src/server/` | Multi-threaded OpenAI HTTP/1.1 + SSE server: `mod.rs` (`serve`, `PrefixCache`), `http.rs` (HTTP/SSE framing), `openai.rs` (`/v1/completions`, `/v1/chat/completions`) |
+| `src/cli/` | Subcommands with shared `ModelLoadArgs`: `mod.rs`, `run.rs`, `repl.rs`, `serve.rs`, `quantize.rs`, and `verify.rs` |
 
 ## Language Model Forward Pass
 

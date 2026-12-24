@@ -5,11 +5,11 @@
 use std::cell::RefCell;
 
 use crate::kernels::scalar;
-use crate::tensor::{
+use crate::core::tensor::{
     decode_to_f32, quantize_activations_q8_0, quantize_activations_q8_k, BlockQ8KAct, BlockQ8_0Act,
     DType, TensorView,
 };
-use crate::threadpool::ThreadPool;
+use crate::core::threadpool::ThreadPool;
 
 /// Detected CPU SIMD instruction set level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

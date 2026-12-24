@@ -10,14 +10,14 @@
 //! - SwiGLU MLP
 //! - Final standard RMSNorm, LM head (tied or untied), `output_multiplier`, and tanh softcap
 
-use crate::config::TextConfig;
-use crate::error::{Error, Result};
+use crate::model::config::TextConfig;
+use crate::core::error::{Error, Result};
 use crate::kernels::cpu::MultiGemmOut;
 use crate::kernels::cuda::{GpuForwardOutcome, GpuKvCache, LayerUploadSpec};
 use crate::kernels::{scalar, Backend};
 use crate::model::kv_cache::KvCache;
-use crate::safetensors::{SafetensorsStore, TensorHandle};
-use crate::tensor::TensorView;
+use crate::formats::safetensors::{SafetensorsStore, TensorHandle};
+use crate::core::tensor::TensorView;
 
 /// Pre-materialized 1D norm weights for a single decoder layer (tiny memory footprint).
 pub struct DecoderLayerNorms {

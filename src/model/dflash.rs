@@ -10,14 +10,14 @@
 
 use std::path::Path;
 
-use crate::config::{DFlashConfig, TextConfig, TextLayerType};
-use crate::error::{Error, Result};
+use crate::model::config::{DFlashConfig, TextConfig, TextLayerType};
+use crate::core::error::{Error, Result};
 use crate::kernels::cpu::MultiGemmOut;
 use crate::kernels::cuda::{DFlashConvUploadSpec, DFlashLayerUploadSpec, GpuDFlashKvCache};
 use crate::kernels::{scalar, Backend};
 use crate::model::decoder::TextDecoder;
-use crate::safetensors::{SafetensorsStore, TensorHandle};
-use crate::tensor::{decode_to_f32, TensorView};
+use crate::formats::safetensors::{SafetensorsStore, TensorHandle};
+use crate::core::tensor::{decode_to_f32, TensorView};
 
 /// Precomputed NeoX/interleaved RoPE cache for the drafter.
 struct DraftRopeCache {
@@ -483,7 +483,7 @@ impl DFlashDrafter {
         let config = if cfg_file.is_file() {
             DFlashConfig::from_path(&cfg_file)?
         } else if !store.gguf_meta().is_empty() {
-            crate::gguf::dflash_config_from_gguf(store.gguf_meta())?
+            crate::formats::gguf::dflash_config_from_gguf(store.gguf_meta())?
         } else {
             return Err(Error::Config(format!(
                 "no config.json found in drafter '{}' and no GGUF metadata available",

@@ -1,7 +1,7 @@
 //! Hybrid KV cache with ring-buffer storage for sliding-window layers and
 //! dynamically growing storage for full-attention layers.
 
-use crate::config::{TextConfig, TextLayerType};
+use crate::model::config::{TextConfig, TextLayerType};
 
 struct LayerCache {
     is_sliding: bool,
