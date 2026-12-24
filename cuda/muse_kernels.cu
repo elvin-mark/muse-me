@@ -222,6 +222,49 @@ int muse_cuda_gemv_qkvg_q8_1(
     return 0;
 }
 
+int muse_cuda_quantize_q8_1(void *d_out_q8, const float *d_x, int m, int k) {
+    int total_blocks = m * (k >> 5);
+    dim3 block(32, 8);
+    int grid = (total_blocks + 7) / 8;
+    kernel_quantize_q8_1<<<grid, block, 0, g_stream>>>(
+        reinterpret_cast<BlockQ8_1 *>(d_out_q8), d_x, total_blocks
+    );
+    return 0;
+}
+
+int muse_cuda_gemm_q8_1(
+    float *d_out,
+    const void *d_x_q8,
+    const void *d_w,
+    uint32_t w_dtype,
+    const float *d_bias,
+    int m,
+    int n,
+    int k
+) {
+    const BlockQ8_1 *xq = reinterpret_cast<const BlockQ8_1 *>(d_x_q8);
+    switch (w_dtype) {
+        case MUSE_DTYPE_Q8_0:
+            launch_gemm_q8_1_typed<MUSE_DTYPE_Q8_0>(d_out, xq, d_w, d_bias, m, n, k);
+            break;
+        case MUSE_DTYPE_Q4_0:
+            launch_gemm_q8_1_typed<MUSE_DTYPE_Q4_0>(d_out, xq, d_w, d_bias, m, n, k);
+            break;
+        case MUSE_DTYPE_GGML_Q8_0:
+            launch_gemm_q8_1_typed<MUSE_DTYPE_GGML_Q8_0>(d_out, xq, d_w, d_bias, m, n, k);
+            break;
+        case MUSE_DTYPE_GGML_Q4_0:
+            launch_gemm_q8_1_typed<MUSE_DTYPE_GGML_Q4_0>(d_out, xq, d_w, d_bias, m, n, k);
+            break;
+        case MUSE_DTYPE_GGML_Q4_K:
+            launch_gemm_q8_1_typed<MUSE_DTYPE_GGML_Q4_K>(d_out, xq, d_w, d_bias, m, n, k);
+            break;
+        default:
+            return -1;
+    }
+    return 0;
+}
+
 int muse_cuda_rmsnorm(
     float *d_out, const float *d_x, const float *d_w,
     int rows, int dim, float eps, int mode, float scale
@@ -238,6 +281,21 @@ int muse_cuda_rmsnorm_q8_1(
     kernel_rmsnorm_q8_1<<<1, 256, 0, g_stream>>>(
         d_out_f32, reinterpret_cast<BlockQ8_1 *>(d_out_q8), d_x, d_w, dim, eps, mode
     );
+    return 0;
+}
+
+int muse_cuda_rmsnorm_q8_1_rows(
+    float *d_out_f32, void *d_out_q8, const float *d_x, const float *d_w,
+    int rows, int dim, float eps, int mode
+) {
+    kernel_rmsnorm_q8_1<<<rows, 256, 0, g_stream>>>(
+        d_out_f32, reinterpret_cast<BlockQ8_1 *>(d_out_q8), d_x, d_w, dim, eps, mode
+    );
+    return 0;
+}
+
+int muse_cuda_argmax(uint32_t *d_out_ids, const float *d_logits, int rows, int vocab) {
+    kernel_argmax_rows<<<rows, 256, 0, g_stream>>>(d_out_ids, d_logits, vocab);
     return 0;
 }
 

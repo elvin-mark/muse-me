@@ -638,9 +638,43 @@ impl MuseGlimmerModel {
                 None => None,
             };
 
-            // Verify all `block_size` tokens in a single target forward pass, capturing logits & taps
-            session.verify_logits.resize(block_size * vocab, 0.0);
-            {
+            // Verify all `block_size` tokens in a single target forward pass, capturing logits/argmax & taps.
+            // On greedy decoding without repeat penalty, compute per-row argmax directly on GPU
+            // to avoid transferring `block_size * vocab * 4B` (~12.8 MB) over PCIe every step.
+            let use_gpu_argmax = params.temperature <= 1e-6
+                && params.repeat_penalty <= 1.0
+                && std::env::var_os("MUSE_DFLASH_DEBUG").is_none();
+            let mut verify_argmax = vec![0u32; block_size];
+            if use_gpu_argmax {
+                if session.gpu_kv.is_none()
+                    || self
+                        .backend
+                        .cuda
+                        .as_ref()
+                        .and_then(|c| c.decoder_offload_summary())
+                        .is_none_or(|(n_gpu, total, has_lm)| n_gpu < total || !has_lm)
+                {
+                    session.verify_logits.resize(block_size * vocab, 0.0);
+                }
+                let mut tap = HiddenTap {
+                    layer_ids: &drafter.config.target_layer_ids,
+                    out: &mut session.tap_buf,
+                };
+                self.decoder.forward_tokens_verify_greedy(
+                    &self.config.text,
+                    &self.store,
+                    &self.backend,
+                    &mut session.kv,
+                    session.gpu_kv.as_mut(),
+                    &mut session.scratch,
+                    &verify_tokens,
+                    anchor_pos,
+                    &mut session.verify_logits,
+                    &mut verify_argmax,
+                    Some(&mut tap),
+                )?;
+            } else {
+                session.verify_logits.resize(block_size * vocab, 0.0);
                 let mut tap = HiddenTap {
                     layer_ids: &drafter.config.target_layer_ids,
                     out: &mut session.tap_buf,
@@ -698,11 +732,8 @@ impl MuseGlimmerModel {
             let mut stopped = false;
 
             for (i, &cand) in draft_tokens.iter().enumerate() {
-                let row = &mut session.verify_logits[i * vocab..(i + 1) * vocab];
-                apply_repeat_penalty(row, &generated, params.repeat_penalty, params.repeat_last_n);
-
-                let accepted = if params.temperature <= 1e-6 {
-                    let target_tok = sample_token(row, params, &mut rng);
+                let accepted = if use_gpu_argmax {
+                    let target_tok = verify_argmax[i];
                     if target_tok == cand {
                         true
                     } else {
@@ -719,33 +750,59 @@ impl MuseGlimmerModel {
                         false
                     }
                 } else {
-                    // Exact speculative rejection sampling (Leviathan et al.)
-                    compute_filtered_probs(row, params, &mut p_probs);
-                    let draft_row = &session.dflash.as_ref().unwrap().scratch.draft_logits
-                        [i * vocab..(i + 1) * vocab];
-                    compute_temperature_probs(draft_row, params.temperature, &mut q_probs);
-                    let p_c = p_probs[cand as usize];
-                    let q_c = q_probs[cand as usize];
-                    let accept_prob = if q_c <= 0.0 {
-                        if p_c > 0.0 { 1.0 } else { 0.0 }
-                    } else {
-                        (p_c / q_c).min(1.0)
-                    };
-                    if rng.next_f32() < accept_prob {
-                        true
-                    } else {
-                        let corr = sample_residual_distribution(&p_probs, &q_probs, &mut rng);
-                        if corr == eos || stop_tokens.contains(&corr) {
-                            stopped = true;
+                    let row = &mut session.verify_logits[i * vocab..(i + 1) * vocab];
+                    apply_repeat_penalty(
+                        row,
+                        &generated,
+                        params.repeat_penalty,
+                        params.repeat_last_n,
+                    );
+                    if params.temperature <= 1e-6 {
+                        let target_tok = sample_token(row, params, &mut rng);
+                        if target_tok == cand {
+                            true
                         } else {
-                            generated.push(corr);
-                            if !on_token(corr) {
+                            if target_tok == eos || stop_tokens.contains(&target_tok) {
                                 stopped = true;
                             } else {
-                                next_anchor = Some(corr);
+                                generated.push(target_tok);
+                                if !on_token(target_tok) {
+                                    stopped = true;
+                                } else {
+                                    next_anchor = Some(target_tok);
+                                }
                             }
+                            false
                         }
-                        false
+                    } else {
+                        // Exact speculative rejection sampling (Leviathan et al.)
+                        compute_filtered_probs(row, params, &mut p_probs);
+                        let draft_row = &session.dflash.as_ref().unwrap().scratch.draft_logits
+                            [i * vocab..(i + 1) * vocab];
+                        compute_temperature_probs(draft_row, params.temperature, &mut q_probs);
+                        let p_c = p_probs[cand as usize];
+                        let q_c = q_probs[cand as usize];
+                        let accept_prob = if q_c <= 0.0 {
+                            if p_c > 0.0 { 1.0 } else { 0.0 }
+                        } else {
+                            (p_c / q_c).min(1.0)
+                        };
+                        if rng.next_f32() < accept_prob {
+                            true
+                        } else {
+                            let corr = sample_residual_distribution(&p_probs, &q_probs, &mut rng);
+                            if corr == eos || stop_tokens.contains(&corr) {
+                                stopped = true;
+                            } else {
+                                generated.push(corr);
+                                if !on_token(corr) {
+                                    stopped = true;
+                                } else {
+                                    next_anchor = Some(corr);
+                                }
+                            }
+                            false
+                        }
                     }
                 };
 
@@ -767,15 +824,19 @@ impl MuseGlimmerModel {
 
             // If all `n_draft` tokens were accepted, sample the bonus token from position `n_draft`
             if !stopped && n_accepted == n_draft && generated.len() < max_new_tokens {
-                let bonus_row =
-                    &mut session.verify_logits[n_draft * vocab..(n_draft + 1) * vocab];
-                apply_repeat_penalty(
-                    bonus_row,
-                    &generated,
-                    params.repeat_penalty,
-                    params.repeat_last_n,
-                );
-                let bonus = sample_token(bonus_row, params, &mut rng);
+                let bonus = if use_gpu_argmax {
+                    verify_argmax[n_draft]
+                } else {
+                    let bonus_row =
+                        &mut session.verify_logits[n_draft * vocab..(n_draft + 1) * vocab];
+                    apply_repeat_penalty(
+                        bonus_row,
+                        &generated,
+                        params.repeat_penalty,
+                        params.repeat_last_n,
+                    );
+                    sample_token(bonus_row, params, &mut rng)
+                };
                 if bonus == eos || stop_tokens.contains(&bonus) {
                     stopped = true;
                 } else {

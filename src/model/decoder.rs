@@ -399,7 +399,47 @@ impl TextDecoder {
         self.embed_tokens(cfg, store, backend, tokens, &mut scratch.x)?;
         self.forward_hidden(
             cfg, store, backend, kv, gpu_kv, scratch, seq_len, start_pos, out_logits, all_logits,
+            tap, None,
+        )
+    }
+
+    /// Greedy speculative verification forward pass: computes per-position argmax token IDs
+    /// directly on GPU (avoiding multi-MB logits D2H copies), falling back to CPU argmax on CPU
+    /// or partial GPU offload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_verify_greedy(
+        &self,
+        cfg: &TextConfig,
+        store: &SafetensorsStore,
+        backend: &Backend,
+        kv: &mut KvCache,
+        gpu_kv: Option<&mut GpuKvCache>,
+        scratch: &mut DecoderScratch,
+        tokens: &[u32],
+        start_pos: usize,
+        out_logits: &mut [f32],
+        out_argmax: &mut [u32],
+        tap: Option<&mut HiddenTap<'_>>,
+    ) -> Result<()> {
+        if tokens.is_empty() {
+            return Err(Error::Model("empty token sequence".into()));
+        }
+        let seq_len = tokens.len();
+        scratch.ensure(cfg, seq_len, start_pos + seq_len);
+        self.embed_tokens(cfg, store, backend, tokens, &mut scratch.x)?;
+        self.forward_hidden(
+            cfg,
+            store,
+            backend,
+            kv,
+            gpu_kv,
+            scratch,
+            seq_len,
+            start_pos,
+            out_logits,
+            true,
             tap,
+            Some(out_argmax),
         )
     }
 
@@ -448,7 +488,7 @@ impl TextDecoder {
         scratch.x.copy_from_slice(embeddings);
         self.forward_hidden(
             cfg, store, backend, kv, gpu_kv, scratch, seq_len, start_pos, out_logits, all_logits,
-            tap,
+            tap, None,
         )
     }
 
@@ -472,6 +512,7 @@ impl TextDecoder {
         out_logits: &mut [f32],
         all_logits: bool,
         mut tap: Option<&mut HiddenTap<'_>>,
+        mut out_argmax: Option<&mut [u32]>,
     ) -> Result<()> {
         let h = cfg.hidden_size;
         if let Some(ref mut t) = tap {
@@ -490,6 +531,7 @@ impl TextDecoder {
                     out_logits,
                     all_logits,
                     Some((t.layer_ids, t.out.as_mut_slice())),
+                    out_argmax.as_deref_mut(),
                 )?,
                 None => cuda.forward_decoder_ext(
                     cfg,
@@ -500,6 +542,7 @@ impl TextDecoder {
                     out_logits,
                     all_logits,
                     None,
+                    out_argmax.as_deref_mut(),
                 )?,
             };
             match outcome {
@@ -832,6 +875,21 @@ impl TextDecoder {
                 cfg.output_multiplier,
                 cfg.final_logit_softcapping,
             );
+            if let Some(argmax_out) = out_argmax {
+                let vocab = cfg.vocab_size;
+                for (pos, dst) in argmax_out.iter_mut().take(seq_len).enumerate() {
+                    let row = &out_logits[pos * vocab..(pos + 1) * vocab];
+                    let mut best_i = 0usize;
+                    let mut best_v = f32::NEG_INFINITY;
+                    for (i, &v) in row.iter().enumerate() {
+                        if v > best_v {
+                            best_v = v;
+                            best_i = i;
+                        }
+                    }
+                    *dst = best_i as u32;
+                }
+            }
         } else {
             // Final standard (non-centered) RMSNorm on last token
             let last_x = &scratch.x[(seq_len - 1) * h..seq_len * h];

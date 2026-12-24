@@ -11,7 +11,9 @@ use super::CudaBackend;
 #[cfg(feature = "cuda")]
 use super::ffi;
 #[cfg(feature = "cuda")]
-use super::memory::{CudaBuf, GpuWeight};
+use super::memory::{is_q8_1_quantized, CudaBuf, GpuWeight};
+#[cfg(feature = "cuda")]
+use super::Q8_1_BLOCK_BYTES;
 
 /// Borrowed host views of one DFlash-2 grouped dynamic convolution for GPU upload.
 pub struct DFlashConvUploadSpec<'a> {
@@ -74,6 +76,7 @@ pub(super) struct GpuDFlashScratch {
     d_ctx_v: CudaBuf,
     d_x: CudaBuf,
     d_norm_x: CudaBuf,
+    d_q8_act: CudaBuf,
     d_q: CudaBuf,
     d_k: CudaBuf,
     d_v: CudaBuf,
@@ -97,6 +100,7 @@ impl GpuDFlashScratch {
             d_ctx_v: CudaBuf::alloc(4)?,
             d_x: CudaBuf::alloc(4)?,
             d_norm_x: CudaBuf::alloc(4)?,
+            d_q8_act: CudaBuf::alloc(Q8_1_BLOCK_BYTES)?,
             d_q: CudaBuf::alloc(4)?,
             d_k: CudaBuf::alloc(4)?,
             d_v: CudaBuf::alloc(4)?,
@@ -129,6 +133,10 @@ impl GpuDFlashScratch {
         }
         self.d_x.ensure(block_size * h * f32_b)?;
         self.d_norm_x.ensure(block_size * h * f32_b)?;
+        let max_q8_elems = fc_in.max(h).max(q_dim).max(inter);
+        let max_rows = block_size.max(n_new_ctx).max(1);
+        self.d_q8_act
+            .ensure(max_rows * max_q8_elems.div_ceil(32) * Q8_1_BLOCK_BYTES)?;
         self.d_q.ensure(block_size * q_dim * f32_b)?;
         self.d_k.ensure(block_size * kv_dim * f32_b)?;
         self.d_v.ensure(block_size * kv_dim * f32_b)?;
@@ -324,13 +332,13 @@ impl CudaBackend {
             .decoder
             .as_ref()
             .and_then(|d| d.lm_head.as_ref())
-            .map(|w| (w.buf.as_ptr(), w.dtype as u32));
+            .map(|w| (w.buf.as_ptr(), w.dtype));
         let plan = match st.dflash.as_mut() {
             Some(p) => p,
             None => return Ok(false),
         };
         let (lm_ptr, lm_dtype) = match plan.lm_head.as_ref() {
-            Some(w) => (w.buf.as_ptr(), w.dtype as u32),
+            Some(w) => (w.buf.as_ptr(), w.dtype),
             None => match shared_lm {
                 Some(pair) => pair,
                 None => return Ok(false),
@@ -358,16 +366,35 @@ impl CudaBackend {
                 .d_ctx_raw
                 .copy_f32_from_host(&new_ctx_features[..n_new_ctx * fc_in])?;
             unsafe {
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_ctx_proj.as_f32_ptr(),
-                    plan.scratch.d_ctx_raw.as_f32_ptr(),
-                    plan.fc.buf.as_ptr(),
-                    plan.fc.dtype as u32,
-                    std::ptr::null(),
-                    n_new_ctx as i32,
-                    h as i32,
-                    fc_in as i32,
-                );
+                if is_q8_1_quantized(plan.fc.dtype, fc_in) {
+                    ffi::muse_cuda_quantize_q8_1(
+                        plan.scratch.d_q8_act.as_ptr(),
+                        plan.scratch.d_ctx_raw.as_f32_ptr(),
+                        n_new_ctx as i32,
+                        fc_in as i32,
+                    );
+                    ffi::muse_cuda_gemm_q8_1(
+                        plan.scratch.d_ctx_proj.as_f32_ptr(),
+                        plan.scratch.d_q8_act.as_ptr(),
+                        plan.fc.buf.as_ptr(),
+                        plan.fc.dtype as u32,
+                        std::ptr::null(),
+                        n_new_ctx as i32,
+                        h as i32,
+                        fc_in as i32,
+                    );
+                } else {
+                    ffi::muse_cuda_gemm(
+                        plan.scratch.d_ctx_proj.as_f32_ptr(),
+                        plan.scratch.d_ctx_raw.as_f32_ptr(),
+                        plan.fc.buf.as_ptr(),
+                        plan.fc.dtype as u32,
+                        std::ptr::null(),
+                        n_new_ctx as i32,
+                        h as i32,
+                        fc_in as i32,
+                    );
+                }
                 ffi::muse_cuda_rmsnorm(
                     plan.scratch.d_ctx_proj.as_f32_ptr(),
                     plan.scratch.d_ctx_proj.as_f32_ptr(),
@@ -498,37 +525,47 @@ impl CudaBackend {
                 } else {
                     plan.scratch.d_norm_x.as_f32_ptr()
                 };
-                // 2. Q, K, V projections for current block
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_q.as_f32_ptr(),
-                    attn_in_ptr,
-                    gl.wq.buf.as_ptr(),
-                    gl.wq.dtype as u32,
-                    std::ptr::null(),
-                    block_size as i32,
-                    q_dim as i32,
-                    h as i32,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_k.as_f32_ptr(),
-                    attn_in_ptr,
-                    gl.wk.buf.as_ptr(),
-                    gl.wk.dtype as u32,
-                    std::ptr::null(),
-                    block_size as i32,
-                    kv_dim as i32,
-                    h as i32,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_v.as_f32_ptr(),
-                    attn_in_ptr,
-                    gl.wv.buf.as_ptr(),
-                    gl.wv.dtype as u32,
-                    std::ptr::null(),
-                    block_size as i32,
-                    kv_dim as i32,
-                    h as i32,
-                );
+                // 2. Q, K, V projections for current block (batched __dp4a when quantized)
+                let q_q8 = is_q8_1_quantized(gl.wq.dtype, h);
+                let k_q8 = is_q8_1_quantized(gl.wk.dtype, h);
+                let v_q8 = is_q8_1_quantized(gl.wv.dtype, h);
+                if q_q8 || k_q8 || v_q8 {
+                    ffi::muse_cuda_quantize_q8_1(
+                        plan.scratch.d_q8_act.as_ptr(),
+                        attn_in_ptr,
+                        block_size as i32,
+                        h as i32,
+                    );
+                }
+                for (dst, w, out_n, use_q8) in [
+                    (plan.scratch.d_q.as_f32_ptr(), &gl.wq, q_dim, q_q8),
+                    (plan.scratch.d_k.as_f32_ptr(), &gl.wk, kv_dim, k_q8),
+                    (plan.scratch.d_v.as_f32_ptr(), &gl.wv, kv_dim, v_q8),
+                ] {
+                    if use_q8 {
+                        ffi::muse_cuda_gemm_q8_1(
+                            dst,
+                            plan.scratch.d_q8_act.as_ptr(),
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            std::ptr::null(),
+                            block_size as i32,
+                            out_n as i32,
+                            h as i32,
+                        );
+                    } else {
+                        ffi::muse_cuda_gemm(
+                            dst,
+                            attn_in_ptr,
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            std::ptr::null(),
+                            block_size as i32,
+                            out_n as i32,
+                            h as i32,
+                        );
+                    }
+                }
                 // 3. Optional QK-norm
                 if let Some(ref wqn) = gl.q_norm {
                     ffi::muse_cuda_rmsnorm(
@@ -709,41 +746,79 @@ impl CudaBackend {
                 } else {
                     plan.scratch.d_norm_x.as_f32_ptr()
                 };
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_mlp_gate.as_f32_ptr(),
-                    mlp_in_ptr,
-                    gl.w_mg.buf.as_ptr(),
-                    gl.w_mg.dtype as u32,
-                    std::ptr::null(),
-                    block_size as i32,
-                    inter as i32,
-                    h as i32,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_mlp_up.as_f32_ptr(),
-                    mlp_in_ptr,
-                    gl.w_mu.buf.as_ptr(),
-                    gl.w_mu.dtype as u32,
-                    std::ptr::null(),
-                    block_size as i32,
-                    inter as i32,
-                    h as i32,
-                );
-                ffi::muse_cuda_swiglu(
-                    plan.scratch.d_mlp_gate.as_f32_ptr(),
-                    plan.scratch.d_mlp_up.as_f32_ptr(),
-                    (block_size * inter) as i32,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_mlp_down.as_f32_ptr(),
-                    plan.scratch.d_mlp_gate.as_f32_ptr(),
-                    gl.w_md.buf.as_ptr(),
-                    gl.w_md.dtype as u32,
-                    std::ptr::null(),
-                    block_size as i32,
-                    h as i32,
-                    inter as i32,
-                );
+                let mg_q8 = is_q8_1_quantized(gl.w_mg.dtype, h);
+                let mu_q8 = is_q8_1_quantized(gl.w_mu.dtype, h);
+                if mg_q8 || mu_q8 {
+                    ffi::muse_cuda_quantize_q8_1(
+                        plan.scratch.d_q8_act.as_ptr(),
+                        mlp_in_ptr,
+                        block_size as i32,
+                        h as i32,
+                    );
+                }
+                for (dst, w, use_q8) in [
+                    (plan.scratch.d_mlp_gate.as_f32_ptr(), &gl.w_mg, mg_q8),
+                    (plan.scratch.d_mlp_up.as_f32_ptr(), &gl.w_mu, mu_q8),
+                ] {
+                    if use_q8 {
+                        ffi::muse_cuda_gemm_q8_1(
+                            dst,
+                            plan.scratch.d_q8_act.as_ptr(),
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            std::ptr::null(),
+                            block_size as i32,
+                            inter as i32,
+                            h as i32,
+                        );
+                    } else {
+                        ffi::muse_cuda_gemm(
+                            dst,
+                            mlp_in_ptr,
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            std::ptr::null(),
+                            block_size as i32,
+                            inter as i32,
+                            h as i32,
+                        );
+                    }
+                }
+                if is_q8_1_quantized(gl.w_md.dtype, inter) {
+                    ffi::muse_cuda_swiglu_q8_1(
+                        std::ptr::null_mut(),
+                        plan.scratch.d_q8_act.as_ptr(),
+                        plan.scratch.d_mlp_gate.as_f32_ptr(),
+                        plan.scratch.d_mlp_up.as_f32_ptr(),
+                        (block_size * inter) as i32,
+                    );
+                    ffi::muse_cuda_gemm_q8_1(
+                        plan.scratch.d_mlp_down.as_f32_ptr(),
+                        plan.scratch.d_q8_act.as_ptr(),
+                        gl.w_md.buf.as_ptr(),
+                        gl.w_md.dtype as u32,
+                        std::ptr::null(),
+                        block_size as i32,
+                        h as i32,
+                        inter as i32,
+                    );
+                } else {
+                    ffi::muse_cuda_swiglu(
+                        plan.scratch.d_mlp_gate.as_f32_ptr(),
+                        plan.scratch.d_mlp_up.as_f32_ptr(),
+                        (block_size * inter) as i32,
+                    );
+                    ffi::muse_cuda_gemm(
+                        plan.scratch.d_mlp_down.as_f32_ptr(),
+                        plan.scratch.d_mlp_gate.as_f32_ptr(),
+                        gl.w_md.buf.as_ptr(),
+                        gl.w_md.dtype as u32,
+                        std::ptr::null(),
+                        block_size as i32,
+                        h as i32,
+                        inter as i32,
+                    );
+                }
                 // 9. Optional DFlash-2 post-MLP grouped local conv + residual add
                 if let Some(ref conv) = gl.mlp_conv {
                     let bpc = if conv.base_per_channel { 1 } else { 0 };
@@ -824,16 +899,35 @@ impl CudaBackend {
                 1.0,
             );
             let pred_hidden = plan.scratch.d_norm_x.as_f32_ptr().add(h);
-            ffi::muse_cuda_gemm(
-                plan.scratch.d_logits.as_f32_ptr(),
-                pred_hidden,
-                lm_ptr,
-                lm_dtype,
-                std::ptr::null(),
-                n_pred as i32,
-                cfg.vocab_size as i32,
-                h as i32,
-            );
+            if is_q8_1_quantized(lm_dtype, h) {
+                ffi::muse_cuda_quantize_q8_1(
+                    plan.scratch.d_q8_act.as_ptr(),
+                    pred_hidden,
+                    n_pred as i32,
+                    h as i32,
+                );
+                ffi::muse_cuda_gemm_q8_1(
+                    plan.scratch.d_logits.as_f32_ptr(),
+                    plan.scratch.d_q8_act.as_ptr(),
+                    lm_ptr,
+                    lm_dtype as u32,
+                    std::ptr::null(),
+                    n_pred as i32,
+                    cfg.vocab_size as i32,
+                    h as i32,
+                );
+            } else {
+                ffi::muse_cuda_gemm(
+                    plan.scratch.d_logits.as_f32_ptr(),
+                    pred_hidden,
+                    lm_ptr,
+                    lm_dtype as u32,
+                    std::ptr::null(),
+                    n_pred as i32,
+                    cfg.vocab_size as i32,
+                    h as i32,
+                );
+            }
             ffi::muse_cuda_logit_softcap(
                 plan.scratch.d_logits.as_f32_ptr(),
                 total_logits as i32,

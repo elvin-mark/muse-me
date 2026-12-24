@@ -53,6 +53,8 @@ pub(super) struct GpuDecoderScratch {
     d_mlp_up: CudaBuf,
     d_mlp_down: CudaBuf,
     d_logits: CudaBuf,
+    d_argmax: CudaBuf,
+    d_tap: CudaBuf,
     h_x: PinnedBuf,
     h_pos: PinnedBuf,
     h_logits: PinnedBuf,
@@ -77,6 +79,8 @@ impl GpuDecoderScratch {
             d_mlp_up: CudaBuf::alloc(4)?,
             d_mlp_down: CudaBuf::alloc(4)?,
             d_logits: CudaBuf::alloc(4)?,
+            d_argmax: CudaBuf::alloc(64)?,
+            d_tap: CudaBuf::alloc(4)?,
             h_x: PinnedBuf::alloc(4096)?,
             h_pos: PinnedBuf::alloc(4)?,
             h_logits: PinnedBuf::alloc(4096)?,
@@ -91,7 +95,7 @@ impl GpuDecoderScratch {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
         let max_q8_elems = h.max(q_dim).max(inter);
-        let q8_bytes = max_q8_elems.div_ceil(32) * Q8_1_BLOCK_BYTES;
+        let q8_bytes = seq_len * max_q8_elems.div_ceil(32) * Q8_1_BLOCK_BYTES;
         let logits_elems = logits_rows.max(1) * cfg.vocab_size;
 
         let mut realloc = false;
@@ -108,6 +112,7 @@ impl GpuDecoderScratch {
         realloc |= self.d_mlp_up.ensure(seq_len * inter * f32_b)?;
         realloc |= self.d_mlp_down.ensure(seq_len * h * f32_b)?;
         realloc |= self.d_logits.ensure(logits_elems * f32_b)?;
+        realloc |= self.d_argmax.ensure(logits_rows.max(1) * std::mem::size_of::<u32>())?;
         if realloc {
             self.generation += 1;
         }
@@ -303,11 +308,11 @@ impl CudaBackend {
         out_logits: &mut [f32],
     ) -> Result<GpuForwardOutcome> {
         self.forward_decoder_ext(
-            cfg, gpu_kv, host_x, seq_len, start_pos, out_logits, false, None,
+            cfg, gpu_kv, host_x, seq_len, start_pos, out_logits, false, None, None,
         )
     }
 
-    /// Extended GPU-resident decoder pass supporting all-position logits and intermediate hidden-state tapping.
+    /// Extended GPU-resident decoder pass supporting all-position logits, GPU argmax, and intermediate hidden-state tapping.
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     pub fn forward_decoder_ext(
@@ -320,6 +325,7 @@ impl CudaBackend {
         out_logits: &mut [f32],
         all_logits: bool,
         mut tap: Option<(&[usize], &mut [f32])>,
+        out_argmax: Option<&mut [u32]>,
     ) -> Result<GpuForwardOutcome> {
         let mut st = self.state.lock().expect("CUDA state mutex poisoned");
         let plan = match st.decoder.as_mut() {
@@ -423,7 +429,9 @@ impl CudaBackend {
             }
         }
 
-        // Prefill path (`seq_len > 1`): single H2D, async stream execution, single D2H.
+        // Prefill / speculative-verify path (`seq_len > 1`):
+        // Uses fused multi-row `BlockQ8_1` producers + single-weight-read `__dp4a` GEMM (`BM <= 16`),
+        // async GPU D2D tap staging (eliminating mid-pass syncs), and optional GPU argmax D2H.
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let inter = cfg.intermediate_size;
@@ -431,62 +439,84 @@ impl CudaBackend {
         let norm_mode = if cfg.norms_precentered { 1 } else { 2 };
         let interleaved = if cfg.rope_interleaved { 1 } else { 0 };
 
+        let n_taps = tap.as_ref().map_or(0, |(ids, _)| ids.len());
+        if n_taps > 0 {
+            plan.scratch
+                .d_tap
+                .ensure(n_taps * seq_len * h * std::mem::size_of::<f32>())?;
+        }
+
         plan.scratch.d_x.copy_f32_from_host(&host_x[..seq_len * h])?;
 
         for (l, gl) in plan.layers.iter().enumerate() {
             let kv_l = &gpu_kv.layers[l];
             let is_sliding = if kv_l.is_sliding { 1 } else { 0 };
+            let q_q8 = is_q8_1_quantized(gl.wq.dtype, h);
+            let k_q8 = is_q8_1_quantized(gl.wk.dtype, h);
+            let v_q8 = is_q8_1_quantized(gl.wv.dtype, h);
+            let g_q8 = is_q8_1_quantized(gl.wg.dtype, h);
+            let any_qkvg_q8 = q_q8 || k_q8 || v_q8 || g_q8;
+            let any_qkvg_f32 = !(q_q8 && k_q8 && v_q8 && g_q8);
             unsafe {
-                ffi::muse_cuda_rmsnorm(
-                    plan.scratch.d_norm_x.as_f32_ptr(),
-                    plan.scratch.d_x.as_f32_ptr(),
-                    gl.input_ln.as_f32_ptr(),
-                    seq_len as i32,
-                    h as i32,
-                    cfg.rms_norm_eps,
-                    norm_mode,
-                    1.0,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_q.as_f32_ptr(),
-                    plan.scratch.d_norm_x.as_f32_ptr(),
-                    gl.wq.buf.as_ptr(),
-                    gl.wq.dtype as u32,
-                    std::ptr::null(),
-                    seq_len as i32,
-                    q_dim as i32,
-                    h as i32,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_k.as_f32_ptr(),
-                    plan.scratch.d_norm_x.as_f32_ptr(),
-                    gl.wk.buf.as_ptr(),
-                    gl.wk.dtype as u32,
-                    std::ptr::null(),
-                    seq_len as i32,
-                    kv_dim as i32,
-                    h as i32,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_v.as_f32_ptr(),
-                    plan.scratch.d_norm_x.as_f32_ptr(),
-                    gl.wv.buf.as_ptr(),
-                    gl.wv.dtype as u32,
-                    std::ptr::null(),
-                    seq_len as i32,
-                    kv_dim as i32,
-                    h as i32,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_attn_gate.as_f32_ptr(),
-                    plan.scratch.d_norm_x.as_f32_ptr(),
-                    gl.wg.buf.as_ptr(),
-                    gl.wg.dtype as u32,
-                    std::ptr::null(),
-                    seq_len as i32,
-                    q_dim as i32,
-                    h as i32,
-                );
+                if any_qkvg_q8 {
+                    let f32_dst = if any_qkvg_f32 {
+                        plan.scratch.d_norm_x.as_f32_ptr()
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    ffi::muse_cuda_rmsnorm_q8_1_rows(
+                        f32_dst,
+                        plan.scratch.d_q8_act.as_ptr(),
+                        plan.scratch.d_x.as_f32_ptr(),
+                        gl.input_ln.as_f32_ptr(),
+                        seq_len as i32,
+                        h as i32,
+                        cfg.rms_norm_eps,
+                        norm_mode,
+                    );
+                } else {
+                    ffi::muse_cuda_rmsnorm(
+                        plan.scratch.d_norm_x.as_f32_ptr(),
+                        plan.scratch.d_x.as_f32_ptr(),
+                        gl.input_ln.as_f32_ptr(),
+                        seq_len as i32,
+                        h as i32,
+                        cfg.rms_norm_eps,
+                        norm_mode,
+                        1.0,
+                    );
+                }
+
+                for (dst, w, out_n, use_q8) in [
+                    (plan.scratch.d_q.as_f32_ptr(), &gl.wq, q_dim, q_q8),
+                    (plan.scratch.d_k.as_f32_ptr(), &gl.wk, kv_dim, k_q8),
+                    (plan.scratch.d_v.as_f32_ptr(), &gl.wv, kv_dim, v_q8),
+                    (plan.scratch.d_attn_gate.as_f32_ptr(), &gl.wg, q_dim, g_q8),
+                ] {
+                    if use_q8 {
+                        ffi::muse_cuda_gemm_q8_1(
+                            dst,
+                            plan.scratch.d_q8_act.as_ptr(),
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            std::ptr::null(),
+                            seq_len as i32,
+                            out_n as i32,
+                            h as i32,
+                        );
+                    } else {
+                        ffi::muse_cuda_gemm(
+                            dst,
+                            plan.scratch.d_norm_x.as_f32_ptr(),
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            std::ptr::null(),
+                            seq_len as i32,
+                            out_n as i32,
+                            h as i32,
+                        );
+                    }
+                }
 
                 if let Some(ref wqn) = gl.q_norm {
                     ffi::muse_cuda_rmsnorm(
@@ -586,21 +616,41 @@ impl CudaBackend {
                     kv_l.capacity as i32,
                     is_sliding,
                 );
-                ffi::muse_cuda_sigmoid_gate(
-                    plan.scratch.d_attn_out.as_f32_ptr(),
-                    plan.scratch.d_attn_gate.as_f32_ptr(),
-                    (seq_len * q_dim) as i32,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_proj_out.as_f32_ptr(),
-                    plan.scratch.d_attn_out.as_f32_ptr(),
-                    gl.wo.buf.as_ptr(),
-                    gl.wo.dtype as u32,
-                    std::ptr::null(),
-                    seq_len as i32,
-                    h as i32,
-                    q_dim as i32,
-                );
+                if is_q8_1_quantized(gl.wo.dtype, q_dim) {
+                    ffi::muse_cuda_sigmoid_gate_q8_1(
+                        std::ptr::null_mut(),
+                        plan.scratch.d_q8_act.as_ptr(),
+                        plan.scratch.d_attn_out.as_f32_ptr(),
+                        plan.scratch.d_attn_gate.as_f32_ptr(),
+                        (seq_len * q_dim) as i32,
+                    );
+                    ffi::muse_cuda_gemm_q8_1(
+                        plan.scratch.d_proj_out.as_f32_ptr(),
+                        plan.scratch.d_q8_act.as_ptr(),
+                        gl.wo.buf.as_ptr(),
+                        gl.wo.dtype as u32,
+                        std::ptr::null(),
+                        seq_len as i32,
+                        h as i32,
+                        q_dim as i32,
+                    );
+                } else {
+                    ffi::muse_cuda_sigmoid_gate(
+                        plan.scratch.d_attn_out.as_f32_ptr(),
+                        plan.scratch.d_attn_gate.as_f32_ptr(),
+                        (seq_len * q_dim) as i32,
+                    );
+                    ffi::muse_cuda_gemm(
+                        plan.scratch.d_proj_out.as_f32_ptr(),
+                        plan.scratch.d_attn_out.as_f32_ptr(),
+                        gl.wo.buf.as_ptr(),
+                        gl.wo.dtype as u32,
+                        std::ptr::null(),
+                        seq_len as i32,
+                        h as i32,
+                        q_dim as i32,
+                    );
+                }
                 ffi::muse_cuda_rmsnorm_add(
                     plan.scratch.d_x.as_f32_ptr(),
                     plan.scratch.d_proj_out.as_f32_ptr(),
@@ -610,51 +660,99 @@ impl CudaBackend {
                     cfg.post_norm_eps,
                     norm_mode,
                 );
-                ffi::muse_cuda_rmsnorm(
-                    plan.scratch.d_norm_x.as_f32_ptr(),
-                    plan.scratch.d_x.as_f32_ptr(),
-                    gl.pre_ffn_ln.as_f32_ptr(),
-                    seq_len as i32,
-                    h as i32,
-                    cfg.rms_norm_eps,
-                    norm_mode,
-                    1.0,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_mlp_gate.as_f32_ptr(),
-                    plan.scratch.d_norm_x.as_f32_ptr(),
-                    gl.w_mg.buf.as_ptr(),
-                    gl.w_mg.dtype as u32,
-                    std::ptr::null(),
-                    seq_len as i32,
-                    inter as i32,
-                    h as i32,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_mlp_up.as_f32_ptr(),
-                    plan.scratch.d_norm_x.as_f32_ptr(),
-                    gl.w_mu.buf.as_ptr(),
-                    gl.w_mu.dtype as u32,
-                    std::ptr::null(),
-                    seq_len as i32,
-                    inter as i32,
-                    h as i32,
-                );
-                ffi::muse_cuda_swiglu(
-                    plan.scratch.d_mlp_gate.as_f32_ptr(),
-                    plan.scratch.d_mlp_up.as_f32_ptr(),
-                    (seq_len * inter) as i32,
-                );
-                ffi::muse_cuda_gemm(
-                    plan.scratch.d_mlp_down.as_f32_ptr(),
-                    plan.scratch.d_mlp_gate.as_f32_ptr(),
-                    gl.w_md.buf.as_ptr(),
-                    gl.w_md.dtype as u32,
-                    std::ptr::null(),
-                    seq_len as i32,
-                    h as i32,
-                    inter as i32,
-                );
+                let mg_q8 = is_q8_1_quantized(gl.w_mg.dtype, h);
+                let mu_q8 = is_q8_1_quantized(gl.w_mu.dtype, h);
+                if mg_q8 || mu_q8 {
+                    let f32_dst = if !(mg_q8 && mu_q8) {
+                        plan.scratch.d_norm_x.as_f32_ptr()
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    ffi::muse_cuda_rmsnorm_q8_1_rows(
+                        f32_dst,
+                        plan.scratch.d_q8_act.as_ptr(),
+                        plan.scratch.d_x.as_f32_ptr(),
+                        gl.pre_ffn_ln.as_f32_ptr(),
+                        seq_len as i32,
+                        h as i32,
+                        cfg.rms_norm_eps,
+                        norm_mode,
+                    );
+                } else {
+                    ffi::muse_cuda_rmsnorm(
+                        plan.scratch.d_norm_x.as_f32_ptr(),
+                        plan.scratch.d_x.as_f32_ptr(),
+                        gl.pre_ffn_ln.as_f32_ptr(),
+                        seq_len as i32,
+                        h as i32,
+                        cfg.rms_norm_eps,
+                        norm_mode,
+                        1.0,
+                    );
+                }
+                for (dst, w, use_q8) in [
+                    (plan.scratch.d_mlp_gate.as_f32_ptr(), &gl.w_mg, mg_q8),
+                    (plan.scratch.d_mlp_up.as_f32_ptr(), &gl.w_mu, mu_q8),
+                ] {
+                    if use_q8 {
+                        ffi::muse_cuda_gemm_q8_1(
+                            dst,
+                            plan.scratch.d_q8_act.as_ptr(),
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            std::ptr::null(),
+                            seq_len as i32,
+                            inter as i32,
+                            h as i32,
+                        );
+                    } else {
+                        ffi::muse_cuda_gemm(
+                            dst,
+                            plan.scratch.d_norm_x.as_f32_ptr(),
+                            w.buf.as_ptr(),
+                            w.dtype as u32,
+                            std::ptr::null(),
+                            seq_len as i32,
+                            inter as i32,
+                            h as i32,
+                        );
+                    }
+                }
+                if is_q8_1_quantized(gl.w_md.dtype, inter) {
+                    ffi::muse_cuda_swiglu_q8_1(
+                        std::ptr::null_mut(),
+                        plan.scratch.d_q8_act.as_ptr(),
+                        plan.scratch.d_mlp_gate.as_f32_ptr(),
+                        plan.scratch.d_mlp_up.as_f32_ptr(),
+                        (seq_len * inter) as i32,
+                    );
+                    ffi::muse_cuda_gemm_q8_1(
+                        plan.scratch.d_mlp_down.as_f32_ptr(),
+                        plan.scratch.d_q8_act.as_ptr(),
+                        gl.w_md.buf.as_ptr(),
+                        gl.w_md.dtype as u32,
+                        std::ptr::null(),
+                        seq_len as i32,
+                        h as i32,
+                        inter as i32,
+                    );
+                } else {
+                    ffi::muse_cuda_swiglu(
+                        plan.scratch.d_mlp_gate.as_f32_ptr(),
+                        plan.scratch.d_mlp_up.as_f32_ptr(),
+                        (seq_len * inter) as i32,
+                    );
+                    ffi::muse_cuda_gemm(
+                        plan.scratch.d_mlp_down.as_f32_ptr(),
+                        plan.scratch.d_mlp_gate.as_f32_ptr(),
+                        gl.w_md.buf.as_ptr(),
+                        gl.w_md.dtype as u32,
+                        std::ptr::null(),
+                        seq_len as i32,
+                        h as i32,
+                        inter as i32,
+                    );
+                }
                 ffi::muse_cuda_rmsnorm_add(
                     plan.scratch.d_x.as_f32_ptr(),
                     plan.scratch.d_mlp_down.as_f32_ptr(),
@@ -666,20 +764,40 @@ impl CudaBackend {
                 );
             }
 
-            // Capture tapped hidden states from GPU if requested for this layer.
-            if let Some((layer_ids, ref mut tap_out)) = tap {
-                if layer_ids.contains(&l) {
-                    let mut tmp = vec![0.0f32; seq_len * h];
-                    plan.scratch.d_x.copy_f32_to_host(&mut tmp)?;
-                    let n_taps = layer_ids.len();
-                    let stride = n_taps * h;
-                    for (slot, &tid) in layer_ids.iter().enumerate() {
-                        if tid == l {
-                            for tok in 0..seq_len {
-                                let dst = tok * stride + slot * h;
-                                let src = tok * h;
-                                tap_out[dst..dst + h].copy_from_slice(&tmp[src..src + h]);
-                            }
+            // Stage tapped hidden states via async D2D (zero mid-pass host sync!).
+            if let Some((layer_ids, _)) = tap.as_ref() {
+                for (slot, &tid) in layer_ids.iter().enumerate() {
+                    if tid == l {
+                        let bytes = seq_len * h * std::mem::size_of::<f32>();
+                        let rc = unsafe {
+                            ffi::muse_cuda_d2d(
+                                plan.scratch.d_tap.as_f32_ptr().add(slot * seq_len * h)
+                                    as *mut std::ffi::c_void,
+                                plan.scratch.d_x.as_ptr(),
+                                bytes,
+                            )
+                        };
+                        if rc != 0 {
+                            return Err(Error::Cuda("cudaMemcpyAsync D2D (tap) failed".into()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single D2H copy for all staged hidden-state taps (only if any layer was tapped on GPU).
+        if let Some((layer_ids, ref mut tap_out)) = tap {
+            if !layer_ids.is_empty() {
+                let mut tmp = vec![0.0f32; layer_ids.len() * seq_len * h];
+                plan.scratch.d_tap.copy_f32_to_host(&mut tmp)?;
+                let stride = layer_ids.len() * h;
+                for (slot, &tid) in layer_ids.iter().enumerate() {
+                    if tid < n_gpu {
+                        let slot_base = slot * seq_len * h;
+                        for tok in 0..seq_len {
+                            let dst = tok * stride + slot * h;
+                            let src = slot_base + tok * h;
+                            tap_out[dst..dst + h].copy_from_slice(&tmp[src..src + h]);
                         }
                     }
                 }
@@ -692,26 +810,49 @@ impl CudaBackend {
             if all_logits {
                 let total_logits = seq_len * cfg.vocab_size;
                 unsafe {
-                    ffi::muse_cuda_rmsnorm(
-                        plan.scratch.d_norm_x.as_f32_ptr(),
-                        plan.scratch.d_x.as_f32_ptr(),
-                        final_norm.as_f32_ptr(),
-                        seq_len as i32,
-                        h as i32,
-                        cfg.rms_norm_eps,
-                        1,
-                        1.0,
-                    );
-                    ffi::muse_cuda_gemm(
-                        plan.scratch.d_logits.as_f32_ptr(),
-                        plan.scratch.d_norm_x.as_f32_ptr(),
-                        lm_head.buf.as_ptr(),
-                        lm_head.dtype as u32,
-                        std::ptr::null(),
-                        seq_len as i32,
-                        cfg.vocab_size as i32,
-                        h as i32,
-                    );
+                    if is_q8_1_quantized(lm_head.dtype, h) {
+                        ffi::muse_cuda_rmsnorm_q8_1_rows(
+                            std::ptr::null_mut(),
+                            plan.scratch.d_q8_act.as_ptr(),
+                            plan.scratch.d_x.as_f32_ptr(),
+                            final_norm.as_f32_ptr(),
+                            seq_len as i32,
+                            h as i32,
+                            cfg.rms_norm_eps,
+                            1,
+                        );
+                        ffi::muse_cuda_gemm_q8_1(
+                            plan.scratch.d_logits.as_f32_ptr(),
+                            plan.scratch.d_q8_act.as_ptr(),
+                            lm_head.buf.as_ptr(),
+                            lm_head.dtype as u32,
+                            std::ptr::null(),
+                            seq_len as i32,
+                            cfg.vocab_size as i32,
+                            h as i32,
+                        );
+                    } else {
+                        ffi::muse_cuda_rmsnorm(
+                            plan.scratch.d_norm_x.as_f32_ptr(),
+                            plan.scratch.d_x.as_f32_ptr(),
+                            final_norm.as_f32_ptr(),
+                            seq_len as i32,
+                            h as i32,
+                            cfg.rms_norm_eps,
+                            1,
+                            1.0,
+                        );
+                        ffi::muse_cuda_gemm(
+                            plan.scratch.d_logits.as_f32_ptr(),
+                            plan.scratch.d_norm_x.as_f32_ptr(),
+                            lm_head.buf.as_ptr(),
+                            lm_head.dtype as u32,
+                            std::ptr::null(),
+                            seq_len as i32,
+                            cfg.vocab_size as i32,
+                            h as i32,
+                        );
+                    }
                     ffi::muse_cuda_logit_softcap(
                         plan.scratch.d_logits.as_f32_ptr(),
                         total_logits as i32,
@@ -719,9 +860,27 @@ impl CudaBackend {
                         cfg.final_logit_softcapping,
                     );
                 }
-                plan.scratch
-                    .d_logits
-                    .copy_f32_to_host(&mut out_logits[..total_logits])?;
+                if let Some(argmax_out) = out_argmax {
+                    unsafe {
+                        ffi::muse_cuda_argmax(
+                            plan.scratch.d_argmax.as_ptr() as *mut u32,
+                            plan.scratch.d_logits.as_f32_ptr(),
+                            seq_len as i32,
+                            cfg.vocab_size as i32,
+                        );
+                    }
+                    let argmax_bytes = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            argmax_out.as_mut_ptr() as *mut u8,
+                            seq_len * std::mem::size_of::<u32>(),
+                        )
+                    };
+                    plan.scratch.d_argmax.copy_to_host(argmax_bytes)?;
+                } else {
+                    plan.scratch
+                        .d_logits
+                        .copy_f32_to_host(&mut out_logits[..total_logits])?;
+                }
                 return Ok(GpuForwardOutcome::Complete);
             }
             unsafe {
@@ -811,6 +970,7 @@ impl CudaBackend {
         _out_logits: &mut [f32],
         _all_logits: bool,
         _tap: Option<(&[usize], &mut [f32])>,
+        _out_argmax: Option<&mut [u32]>,
     ) -> Result<GpuForwardOutcome> {
         Ok(GpuForwardOutcome::ContinueOnCpuFromLayer(0))
     }

@@ -49,7 +49,7 @@ __global__ void kernel_rmsnorm(
     }
 }
 
-// Fused decode (rows == 1) RMSNorm + BlockQ8_1 quantization (1 block = 8 warps = 256 threads).
+// Fused multi-row RMSNorm + `BlockQ8_1` quantization (grid = rows, block = 8 warps = 256 threads).
 __global__ void kernel_rmsnorm_q8_1(
     float *__restrict__ out_f32,
     BlockQ8_1 *__restrict__ out_q8,
@@ -59,9 +59,15 @@ __global__ void kernel_rmsnorm_q8_1(
     float eps,
     int mode
 ) {
+    int row = blockIdx.x;
+    const float *xr = x + static_cast<size_t>(row) * dim;
+    float *orow = out_f32 ? (out_f32 + static_cast<size_t>(row) * dim) : nullptr;
+    int nb = dim >> 5;
+    BlockQ8_1 *oq8 = out_q8 ? (out_q8 + static_cast<size_t>(row) * nb) : nullptr;
+
     float sum_sq = 0.0f;
     for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-        float v = x[i];
+        float v = xr[i];
         sum_sq = fmaf(v, v, sum_sq);
     }
 
@@ -81,17 +87,16 @@ __global__ void kernel_rmsnorm_q8_1(
     __syncthreads();
 
     float inv_rms = smem[0];
-    int nb = dim >> 5;
     for (int b = wid; b < nb; b += num_warps) {
         int idx = b * 32 + lane;
-        float v = x[idx] * inv_rms;
+        float v = xr[idx] * inv_rms;
         if (mode == 1) {
             v *= w[idx];
         } else if (mode == 2) {
             v *= (1.0f + w[idx]);
         }
-        if (out_f32) out_f32[idx] = v;
-        if (out_q8) warp_quantize_q8_1(v, out_q8 + b, lane);
+        if (orow) orow[idx] = v;
+        if (oq8) warp_quantize_q8_1(v, oq8 + b, lane);
     }
 }
 
@@ -262,6 +267,63 @@ __global__ void kernel_logit_softcap(float *logits, int n, float output_multipli
             logits[i] = softcap * tanhf(logits[i] * (output_multiplier / softcap));
         } else {
             logits[i] *= output_multiplier;
+        }
+    }
+}
+
+// Per-row GPU argmax: 1 block (256 threads = 8 warps) per row -> writes `out_ids[row]`.
+__global__ void kernel_argmax_rows(
+    uint32_t *__restrict__ out_ids,
+    const float *__restrict__ logits,
+    int vocab
+) {
+    int row = blockIdx.x;
+    const float *r = logits + static_cast<size_t>(row) * vocab;
+
+    float best_v = -1e30f;
+    int best_i = 0;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+        float v = r[i];
+        if (v > best_v) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        int oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    __shared__ float s_val[8];
+    __shared__ int s_idx[8];
+    if (lane == 0) {
+        s_val[wid] = best_v;
+        s_idx[wid] = best_i;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        float v = (lane < 8) ? s_val[lane] : -1e30f;
+        int idx = (lane < 8) ? s_idx[lane] : 0;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, v, off);
+            int oi = __shfl_down_sync(0xFFFFFFFFu, idx, off);
+            if (ov > v || (ov == v && oi < idx)) {
+                v = ov;
+                idx = oi;
+            }
+        }
+        if (lane == 0) {
+            out_ids[row] = static_cast<uint32_t>(idx);
         }
     }
 }

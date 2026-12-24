@@ -65,6 +65,22 @@
             n_kv: i32,
             k: i32,
         ) -> i32;
+        pub fn muse_cuda_quantize_q8_1(
+            d_out_q8: *mut c_void,
+            d_x: *const f32,
+            m: i32,
+            k: i32,
+        ) -> i32;
+        pub fn muse_cuda_gemm_q8_1(
+            d_out: *mut f32,
+            d_x_q8: *const c_void,
+            d_w: *const c_void,
+            w_dtype: u32,
+            d_bias: *const f32,
+            m: i32,
+            n: i32,
+            k: i32,
+        ) -> i32;
         pub fn muse_cuda_rmsnorm(
             d_out: *mut f32,
             d_x: *const f32,
@@ -83,6 +99,22 @@
             dim: i32,
             eps: f32,
             mode: i32,
+        ) -> i32;
+        pub fn muse_cuda_rmsnorm_q8_1_rows(
+            d_out_f32: *mut f32,
+            d_out_q8: *mut c_void,
+            d_x: *const f32,
+            d_w: *const f32,
+            rows: i32,
+            dim: i32,
+            eps: f32,
+            mode: i32,
+        ) -> i32;
+        pub fn muse_cuda_argmax(
+            d_out_ids: *mut u32,
+            d_logits: *const f32,
+            rows: i32,
+            vocab: i32,
         ) -> i32;
         pub fn muse_cuda_rmsnorm_add(
             d_residual: *mut f32,

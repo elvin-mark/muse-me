@@ -92,6 +92,21 @@ int muse_cuda_gemv_qkvg_q8_1(
     int k
 );
 
+// Quantize `m * k` FP32 activations into `m * (k / 32)` contiguous `BlockQ8_1` blocks.
+int muse_cuda_quantize_q8_1(void *d_out_q8, const float *d_x, int m, int k);
+
+// Batched __dp4a quantized GEMM (`m >= 1`, single weight read for up to `BM = 16` tokens).
+int muse_cuda_gemm_q8_1(
+    float *d_out,
+    const void *d_x_q8,
+    const void *d_w,
+    uint32_t w_dtype,
+    const float *d_bias,
+    int m,
+    int n,
+    int k
+);
+
 // mode: 0 = weightless (multiplied by `scale`), 1 = standard (w * x), 2 = centered ((1 + w) * x)
 int muse_cuda_rmsnorm(
     float *d_out,
@@ -114,6 +129,21 @@ int muse_cuda_rmsnorm_q8_1(
     float eps,
     int mode
 );
+
+// Fused multi-row RMSNorm + `BlockQ8_1` quantization (`d_out_f32` optional).
+int muse_cuda_rmsnorm_q8_1_rows(
+    float *d_out_f32,
+    void *d_out_q8,
+    const float *d_x,
+    const float *d_w,
+    int rows,
+    int dim,
+    float eps,
+    int mode
+);
+
+// Per-row GPU argmax: writes `d_out_ids[r] = argmax(d_logits[r, 0..vocab])` for `r in 0..rows`.
+int muse_cuda_argmax(uint32_t *d_out_ids, const float *d_logits, int rows, int vocab);
 
 // Fused post-norm + residual add: `d_residual[r, i] += rmsnorm(d_x[r, :], d_w, eps, mode)[i]`
 int muse_cuda_rmsnorm_add(
