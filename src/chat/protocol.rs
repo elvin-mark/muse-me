@@ -441,6 +441,12 @@ impl ChannelStreamParser {
                 Channel::Tool(name) => {
                     tool_buf.push_str(&holdback);
                     let calls = parse_atem_tool_calls(&tool_buf, Some(&name), &mut self.next_call_id);
+                    if calls.is_empty() && !tool_buf.trim().is_empty() {
+                        let preview: String = tool_buf.trim().chars().take(160).collect();
+                        eprintln!(
+                            "[protocol] warning: could not parse tool block for to={name}: {preview:?}"
+                        );
+                    }
                     for tc in calls {
                         events.push(ChannelEvent::ToolCall(tc));
                     }
@@ -553,6 +559,12 @@ impl ChannelStreamParser {
                                     Some(name),
                                     &mut self.next_call_id,
                                 );
+                                if calls.is_empty() && !completed.trim().is_empty() {
+                                    let preview: String = completed.trim().chars().take(160).collect();
+                                    eprintln!(
+                                        "[protocol] warning: could not parse tool block for to={name}: {preview:?}"
+                                    );
+                                }
                                 for tc in calls {
                                     events.push(ChannelEvent::ToolCall(tc));
                                 }

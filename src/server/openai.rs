@@ -144,7 +144,7 @@ pub(crate) fn handle_completions(
     let max_tokens = json
         .get("max_tokens")
         .and_then(JsonValue::as_usize)
-        .unwrap_or(128);
+        .unwrap_or(512);
     let stream_mode = json
         .get("stream")
         .and_then(JsonValue::as_bool)
@@ -367,7 +367,7 @@ pub(crate) fn handle_chat_completions(
         .get("max_tokens")
         .or_else(|| json.get("max_completion_tokens"))
         .and_then(JsonValue::as_usize)
-        .unwrap_or(256);
+        .unwrap_or(4096);
     let stream_mode = json
         .get("stream")
         .and_then(JsonValue::as_bool)

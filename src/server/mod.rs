@@ -168,11 +168,20 @@ fn handle_connection(
             );
             http::write_response(&mut stream, "200 OK", "application/json", &body)?;
         }
-        ("GET", "/v1/models") => {
+        ("GET", "/v1/models") | ("GET", "/models") => {
             let now = unix_ts();
             let body = format!(
                 "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"created\":{now},\"owned_by\":\"muse-me\"}}]}}",
                 json_quote(model_name)
+            );
+            http::write_response(&mut stream, "200 OK", "application/json", &body)?;
+        }
+        ("GET", "/props") => {
+            let n_ctx = model.config.text.max_position_embeddings;
+            let body = format!(
+                "{{\"default_generation_settings\":{{\"n_ctx\":{n_ctx}}},\"model_alias\":{},\"total_slots\":1,\"modalities\":{{\"vision\":{}}}}}",
+                json_quote(model_name),
+                model.vision.is_some()
             );
             http::write_response(&mut stream, "200 OK", "application/json", &body)?;
         }
