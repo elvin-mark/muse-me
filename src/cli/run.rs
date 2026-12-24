@@ -106,6 +106,7 @@ pub(super) fn cmd_run(args: &[String]) -> Result<()> {
     let mut first_token_at: Option<Instant> = None;
     let prompt_token_count: usize;
     let mut stdout = io::stdout();
+    let mut utf8_dec = tok.streaming_decoder();
     let mut printer = if raw {
         None
     } else {
@@ -156,12 +157,14 @@ pub(super) fn cmd_run(args: &[String]) -> Result<()> {
                 if first_token_at.is_none() {
                     first_token_at = Some(Instant::now());
                 }
-                let piece = tok.decode_token(tid);
-                if let Some(ref mut p) = printer {
-                    p.push(&piece, &mut stdout);
-                } else {
-                    let _ = write!(stdout, "{piece}");
-                    let _ = stdout.flush();
+                let piece = utf8_dec.push(tid);
+                if !piece.is_empty() {
+                    if let Some(ref mut p) = printer {
+                        p.push(&piece, &mut stdout);
+                    } else {
+                        let _ = write!(stdout, "{piece}");
+                        let _ = stdout.flush();
+                    }
                 }
                 true
             },
@@ -191,18 +194,29 @@ pub(super) fn cmd_run(args: &[String]) -> Result<()> {
                 if first_token_at.is_none() {
                     first_token_at = Some(Instant::now());
                 }
-                let piece = tok.decode_token(tid);
-                if let Some(ref mut p) = printer {
-                    p.push(&piece, &mut stdout);
-                } else {
-                    let _ = write!(stdout, "{piece}");
-                    let _ = stdout.flush();
+                let piece = utf8_dec.push(tid);
+                if !piece.is_empty() {
+                    if let Some(ref mut p) = printer {
+                        p.push(&piece, &mut stdout);
+                    } else {
+                        let _ = write!(stdout, "{piece}");
+                        let _ = stdout.flush();
+                    }
                 }
                 true
             },
         )?;
         (gen, gen_start)
     };
+    let tail = utf8_dec.flush();
+    if !tail.is_empty() {
+        if let Some(ref mut p) = printer {
+            p.push(&tail, &mut stdout);
+        } else {
+            let _ = write!(stdout, "{tail}");
+            let _ = stdout.flush();
+        }
+    }
     if let Some(ref mut p) = printer {
         p.finish(&mut stdout);
     }

@@ -142,6 +142,7 @@ pub(super) fn cmd_repl(args: &[String]) -> Result<()> {
             "<|eot|>".to_string()
         };
 
+        let mut utf8_dec = tok.streaming_decoder();
         let mut printer = CliChannelPrinter::new(show_reasoning);
         if let Some(img) = pending_image.take() {
             let (mm_embeds, mm_tokens) =
@@ -160,7 +161,10 @@ pub(super) fn cmd_repl(args: &[String]) -> Result<()> {
                 &params,
                 &stop_tokens,
                 |tid| {
-                    printer.push(&tok.decode_token(tid), &mut stdout);
+                    let piece = utf8_dec.push(tid);
+                    if !piece.is_empty() {
+                        printer.push(&piece, &mut stdout);
+                    }
                     true
                 },
             )?;
@@ -176,10 +180,17 @@ pub(super) fn cmd_repl(args: &[String]) -> Result<()> {
                 &params,
                 &stop_tokens,
                 |tid| {
-                    printer.push(&tok.decode_token(tid), &mut stdout);
+                    let piece = utf8_dec.push(tid);
+                    if !piece.is_empty() {
+                        printer.push(&piece, &mut stdout);
+                    }
                     true
                 },
             )?;
+        }
+        let tail = utf8_dec.flush();
+        if !tail.is_empty() {
+            printer.push(&tail, &mut stdout);
         }
         printer.finish(&mut stdout);
         println!();

@@ -173,28 +173,33 @@ impl Tokenizer {
         ids
     }
 
+    /// Append the raw UTF-8 bytes for a single token ID into `out`.
+    pub fn decode_token_bytes(&self, id: u32, skip_special: bool, out: &mut Vec<u8>) {
+        let Some(piece) = self.id_to_token(id) else {
+            return;
+        };
+        let is_special = self.special_tokens.iter().any(|(_, sid)| *sid == id);
+        if is_special {
+            if !skip_special {
+                out.extend_from_slice(piece.as_bytes());
+            }
+            return;
+        }
+        for ch in piece.chars() {
+            if let Some(&b) = self.byte_decoder.get(&ch) {
+                out.push(b);
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+
     /// Decode a sequence of token IDs back into a UTF-8 string.
     pub fn decode(&self, ids: &[u32], skip_special: bool) -> String {
         let mut bytes = Vec::new();
         for &id in ids {
-            let Some(piece) = self.id_to_token(id) else {
-                continue;
-            };
-            if skip_special && self.special_tokens.iter().any(|(_, sid)| *sid == id) {
-                continue;
-            }
-            if self.special_tokens.iter().any(|(_, sid)| *sid == id) {
-                bytes.extend_from_slice(piece.as_bytes());
-                continue;
-            }
-            for ch in piece.chars() {
-                if let Some(&b) = self.byte_decoder.get(&ch) {
-                    bytes.push(b);
-                } else {
-                    let mut buf = [0u8; 4];
-                    bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                }
-            }
+            self.decode_token_bytes(id, skip_special, &mut bytes);
         }
         String::from_utf8_lossy(&bytes).into_owned()
     }
@@ -202,6 +207,15 @@ impl Tokenizer {
     /// Decode a single token ID into display text.
     pub fn decode_token(&self, id: u32) -> String {
         self.decode(&[id], false)
+    }
+
+    /// Create an incremental UTF-8 streaming decoder that buffers incomplete multi-byte
+    /// UTF-8 sequences split across consecutive BPE tokens.
+    pub fn streaming_decoder(&self) -> StreamingDecoder<'_> {
+        StreamingDecoder {
+            tok: self,
+            buf: Vec::new(),
+        }
     }
 
     fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
@@ -238,6 +252,57 @@ impl Tokenizer {
                 out.push(id);
             }
         }
+    }
+}
+
+/// Incremental UTF-8 streaming decoder that holds back incomplete multi-byte UTF-8 sequences
+/// split across consecutive BPE tokens so they never stream as `\u{FFFD}`.
+pub struct StreamingDecoder<'a> {
+    tok: &'a Tokenizer,
+    buf: Vec<u8>,
+}
+
+impl<'a> StreamingDecoder<'a> {
+    /// Push the next generated token ID and return all newly completed valid UTF-8 text.
+    pub fn push(&mut self, id: u32) -> String {
+        self.tok.decode_token_bytes(id, false, &mut self.buf);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.buf) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.buf.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&self.buf[..valid]).expect("validated UTF-8"),
+                        );
+                        self.buf.drain(..valid);
+                    }
+                    if let Some(invalid_len) = e.error_len() {
+                        out.push('\u{FFFD}');
+                        self.buf.drain(..invalid_len);
+                    } else {
+                        // Incomplete trailing UTF-8 sequence; wait for subsequent tokens.
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Flush any remaining incomplete bytes at end-of-generation.
+    pub fn flush(&mut self) -> String {
+        if self.buf.is_empty() {
+            return String::new();
+        }
+        let s = String::from_utf8_lossy(&self.buf).into_owned();
+        self.buf.clear();
+        s
     }
 }
 
@@ -663,5 +728,30 @@ mod tests {
         );
         assert!(!no_tools.contains("# Tools"));
         assert!(no_tools.contains("# Valid recipients: \"self\", \"commentary\", \"user\"."));
+    }
+
+    #[test]
+    fn streaming_decoder_buffers_split_multibyte_utf8_tokens() {
+        let (byte_enc, _) = build_gpt2_byte_tables();
+        // Split 4-byte emoji 🚀 (F0 9F 9A 80) and 3-byte CJK 日 (E6 97 A5) across single-byte tokens.
+        let raw_bytes = "🚀日!".as_bytes();
+        let vocab: Vec<String> = raw_bytes
+            .iter()
+            .map(|&b| byte_enc[b as usize].to_string())
+            .collect();
+        let tok = Tokenizer::from_parts(vocab, Vec::new(), Vec::new());
+
+        let mut dec = tok.streaming_decoder();
+        let mut assembled = String::new();
+        for id in 0..raw_bytes.len() as u32 {
+            let chunk = dec.push(id);
+            assert!(
+                !chunk.contains('\u{FFFD}'),
+                "split UTF-8 byte leaked replacement char: {chunk:?}"
+            );
+            assembled.push_str(&chunk);
+        }
+        assembled.push_str(&dec.flush());
+        assert_eq!(assembled, "🚀日!");
     }
 }
