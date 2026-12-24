@@ -50,7 +50,10 @@ impl PrefixCache {
             .expect("prefix cache mutex poisoned")
             .take();
         let Some(mut entry) = taken else {
-            return (model.new_session(prompt_ids.len() + max_tokens + 16), 0);
+            // Start with a modest KV capacity and let `GpuKvCache`/`KvCache` grow on demand
+            // so large `max_tokens` defaults (e.g. 4096..16384) don't eagerly OOM tight 24 GB GPUs.
+            let init_cap = (prompt_ids.len() + max_tokens.min(512) + 16).min(4096);
+            return (model.new_session(init_cap), 0);
         };
 
         let lcp = entry

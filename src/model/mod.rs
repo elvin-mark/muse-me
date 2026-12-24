@@ -221,43 +221,54 @@ impl MuseGlimmerModel {
     }
 
     /// Prefill a sequence of token IDs starting at `start_pos`.
+    ///
+    /// Processes long prompts in 512-token chunks to bound peak GPU/CPU scratch memory
+    /// while preserving exact causal attention & DFlash-2 feature tapping parity.
     pub fn prefill_tokens<'a>(
         &self,
         session: &'a mut InferenceSession,
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<&'a [f32]> {
-        if let (Some(ref drafter), Some(ref mut ds)) = (&self.drafter, &mut session.dflash) {
-            let mut tap = HiddenTap {
-                layer_ids: &drafter.config.target_layer_ids,
-                out: &mut session.tap_buf,
-            };
-            self.decoder.forward_tokens_ext(
-                &self.config.text,
-                &self.store,
-                &self.backend,
-                &mut session.kv,
-                session.gpu_kv.as_mut(),
-                &mut session.scratch,
-                tokens,
-                start_pos,
-                &mut session.logits,
-                false,
-                Some(&mut tap),
-            )?;
-            ds.push_context_features(&session.tap_buf, tokens.len(), start_pos);
-        } else {
-            self.decoder.forward_tokens(
-                &self.config.text,
-                &self.store,
-                &self.backend,
-                &mut session.kv,
-                session.gpu_kv.as_mut(),
-                &mut session.scratch,
-                tokens,
-                start_pos,
-                &mut session.logits,
-            )?;
+        const PREFILL_CHUNK: usize = 512;
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let chunk_len = (tokens.len() - offset).min(PREFILL_CHUNK);
+            let chunk = &tokens[offset..offset + chunk_len];
+            let chunk_pos = start_pos + offset;
+            if let (Some(ref drafter), Some(ref mut ds)) = (&self.drafter, &mut session.dflash) {
+                let mut tap = HiddenTap {
+                    layer_ids: &drafter.config.target_layer_ids,
+                    out: &mut session.tap_buf,
+                };
+                self.decoder.forward_tokens_ext(
+                    &self.config.text,
+                    &self.store,
+                    &self.backend,
+                    &mut session.kv,
+                    session.gpu_kv.as_mut(),
+                    &mut session.scratch,
+                    chunk,
+                    chunk_pos,
+                    &mut session.logits,
+                    false,
+                    Some(&mut tap),
+                )?;
+                ds.push_context_features(&session.tap_buf, chunk.len(), chunk_pos);
+            } else {
+                self.decoder.forward_tokens(
+                    &self.config.text,
+                    &self.store,
+                    &self.backend,
+                    &mut session.kv,
+                    session.gpu_kv.as_mut(),
+                    &mut session.scratch,
+                    chunk,
+                    chunk_pos,
+                    &mut session.logits,
+                )?;
+            }
+            offset += chunk_len;
         }
         Ok(&session.logits)
     }
